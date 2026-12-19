@@ -1351,26 +1351,25 @@ export async function listenOffice(
 		})
 		assertSuccessfulResponse(initial, 'subscribe')
 		function handle(response: LeapResponse) {
-			const rows = response.Body?.ZoneStatuses as
-				| Array<{ Zone?: { href?: string } }>
-				| undefined
-			for (const status of rows ?? []) {
-				const href = status.Zone?.href
+			// QSX firmware can return individual ZoneStatus bodies or a batch.
+			const batch = response.Body?.ZoneStatuses
+			const rows: unknown[] = Array.isArray(batch)
+				? batch
+				: [response.Body?.ZoneStatus]
+			for (const row of rows) {
+				if (!row || typeof row !== 'object') continue
+				const status = row as { Zone?: { href?: string }; href?: string }
+				const href = (
+					status.Zone?.href ??
+					status.href ??
+					response.Header?.Url
+				)?.replace(/\/status$/, '')
 				if (!href || !members.has(href)) continue
 				const id = extractResourceId(href)
 				if (!officeIds.has(id)) continue
 				const mapped = mapZoneStatus({ Body: { ZoneStatus: status } })
 				if (mapped)
 					report(id, {
-						level: mapped.level,
-						switchedLevel: mapped.switchedLevel,
-					})
-			}
-			const single = response.Header?.Url?.match(/^\/zone\/(\d+)\/status$/)?.[1]
-			if (single && officeIds.has(single)) {
-				const mapped = mapZoneStatus(response)
-				if (mapped)
-					report(single, {
 						level: mapped.level,
 						switchedLevel: mapped.switchedLevel,
 					})
@@ -1387,6 +1386,10 @@ export async function listenOffice(
 				}) + '\n',
 			)
 		}
+		// A QSX subscription acknowledgement can have no initial values.
+		// Request the baseline after subscribing so changes during startup arrive
+		// on the same stream in processor order.
+		for (const id of officeIds) read('/zone/' + id + '/status')
 		let ticks = 0
 		ping = setInterval(() => {
 			if (++ticks % 10 === 0) {
