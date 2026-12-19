@@ -1274,3 +1274,15 @@ Lutron handlers in the same style as the Roku mocks:
 
 That lets the adapter, MCP surface, and admin routes run in local development
 and tests without needing physical local-network devices.
+
+### Office lighting stream
+
+The optional `scope: "office"` on `lutron_get_inventory` starts one LEAP
+subscription on the enrolled processor. It verifies area membership and projects
+only the eleven enrolled lights. Ordinary inventory calls are unchanged. The
+connector reconciles individual levels every five minutes and reconnects after a
+broken stream. The authenticated MCP result includes the process public key,
+delivery status and update count. The desk snapshot job pins that public key.
+Only signed refresh timestamps are POSTed to the fixed desk endpoint. A restart
+creates a new signing key, so delivery retries until the next snapshot refresh.
+No command or room state is accepted from the webhook.

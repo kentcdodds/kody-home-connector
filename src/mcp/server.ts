@@ -1981,9 +1981,10 @@ export function createHomeConnectorMcpServer(input: {
 			name: 'lutron_get_inventory',
 			title: 'Get Lutron Inventory',
 			description:
-				'Read the live area, zone, control-station, and scene-button inventory from a Lutron processor.',
+				'Read the live area, zone, control-station, and scene-button inventory from a Lutron processor. Use scope office for subscribed Office lighting only.',
 			...buildToolInputSchema({
 				processorId: z.string().min(1),
+				scope: z.literal('office').optional(),
 			}),
 			annotations: {
 				readOnlyHint: true,
@@ -1992,6 +1993,13 @@ export function createHomeConnectorMcpServer(input: {
 		async (args) => {
 			return await handleExpectedLutronError(async () => {
 				const processorId = String(args['processorId'] ?? '')
+				if (args['scope'] === 'office') {
+					const office = lutron.officeInventory(processorId)
+					return {
+						content: [{ type: 'text', text: 'Office lighting subscription' }],
+						structuredContent: office,
+					}
+				}
 				const result = await lutron.getInventory(processorId)
 				return {
 					content: [

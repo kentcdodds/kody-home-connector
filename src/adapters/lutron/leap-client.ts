@@ -1,4 +1,5 @@
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
+import { officeIds } from './office.ts'
 import { randomUUID } from 'node:crypto'
 import {
 	type LutronArea,
@@ -391,7 +392,7 @@ function setPendingBuffer(socket: TLSSocket, buffer: Buffer) {
 	pendingLeapBuffers.set(socket, buffer)
 }
 
-function readNextLine(socket: TLSSocket) {
+function readNextLine(socket: TLSSocket, timeout = LEAP_SOCKET_TIMEOUT_MS) {
 	return new Promise<string>((resolve, reject) => {
 		let buffer = pendingLeapBuffers.get(socket) ?? Buffer.alloc(0)
 		const initialNewlineIndex = buffer.indexOf(0x0a)
@@ -442,14 +443,10 @@ function readNextLine(socket: TLSSocket) {
 		function onTimeout() {
 			cleanup()
 			socket.destroy()
-			reject(
-				new Error(
-					`Lutron LEAP read timed out after ${LEAP_SOCKET_TIMEOUT_MS}ms.`,
-				),
-			)
+			reject(new Error(`Lutron LEAP read timed out after ${timeout}ms.`))
 		}
 
-		socket.setTimeout(LEAP_SOCKET_TIMEOUT_MS)
+		socket.setTimeout(timeout)
 		socket.on('data', onData)
 		socket.once('error', onError)
 		socket.once('close', onClose)
@@ -460,7 +457,11 @@ function readNextLine(socket: TLSSocket) {
 async function sendLeapMessage(
 	socket: TLSSocket,
 	input: {
-		communiqueType: 'ReadRequest' | 'UpdateRequest' | 'CreateRequest'
+		communiqueType:
+			| 'SubscribeRequest'
+			| 'ReadRequest'
+			| 'UpdateRequest'
+			| 'CreateRequest'
 		url: string
 		body?: Record<string, unknown>
 	},
@@ -1290,5 +1291,118 @@ export async function setLutronShadeLevel(input: {
 		return response
 	} finally {
 		await client.close()
+	}
+}
+
+// This socket is separate from short-lived control requests. Buffer multiple
+// LEAP frames per packet and discard unrelated areas before reporting changes.
+export async function listenOffice(
+	processor: LutronPersistedProcessor,
+	credentials: LutronCredentials,
+	report: (
+		id: string,
+		status: Pick<LutronZoneStatus, 'level' | 'switchedLevel'>,
+	) => void,
+	ready: () => void,
+) {
+	const socket = await createTlsSocket({
+		host: processor.address ?? processor.host,
+		port: processor.leapPort,
+	})
+	socket.on('error', () => socket.destroy())
+	let ping: NodeJS.Timeout | undefined
+	let watchdog: NodeJS.Timeout | undefined
+	try {
+		assertSuccessfulResponse(
+			await sendLeapMessage(socket, {
+				communiqueType: 'UpdateRequest',
+				url: '/login',
+				body: {
+					Login: {
+						ContextType: 'Application',
+						LoginId: credentials.username,
+						Password: credentials.password,
+					},
+				},
+			}),
+			'login',
+		)
+		const area = await sendLeapMessage(socket, {
+			communiqueType: 'ReadRequest',
+			url: '/area/32',
+		})
+		if ((area.Body?.Area as { Name?: string })?.Name !== 'Office')
+			throw Error('Office not found')
+		const zones = await sendLeapMessage(socket, {
+			communiqueType: 'ReadRequest',
+			url: '/area/32/associatedzone',
+		})
+		const members = new Set(
+			((zones.Body?.Zones as { href: string }[] | undefined) ?? []).map(
+				(z) => z.href,
+			),
+		)
+		for (const id of officeIds) {
+			if (!members.has('/zone/' + id)) throw Error('Office mapping changed')
+		}
+		const initial = await sendLeapMessage(socket, {
+			communiqueType: 'SubscribeRequest',
+			url: '/zone/status',
+		})
+		assertSuccessfulResponse(initial, 'subscribe')
+		function handle(response: LeapResponse) {
+			const rows = response.Body?.ZoneStatuses as
+				| Array<{ Zone?: { href?: string } }>
+				| undefined
+			for (const status of rows ?? []) {
+				const href = status.Zone?.href
+				if (!href || !members.has(href)) continue
+				const id = extractResourceId(href)
+				if (!officeIds.has(id)) continue
+				const mapped = mapZoneStatus({ Body: { ZoneStatus: status } })
+				if (mapped)
+					report(id, {
+						level: mapped.level,
+						switchedLevel: mapped.switchedLevel,
+					})
+			}
+			const single = response.Header?.Url?.match(/^\/zone\/(\d+)\/status$/)?.[1]
+			if (single && officeIds.has(single)) {
+				const mapped = mapZoneStatus(response)
+				if (mapped)
+					report(single, {
+						level: mapped.level,
+						switchedLevel: mapped.switchedLevel,
+					})
+			}
+		}
+		handle(initial)
+		ready()
+		watchdog = setTimeout(() => socket.destroy(), 75000)
+		function read(url: string) {
+			socket.write(
+				JSON.stringify({
+					CommuniqueType: 'ReadRequest',
+					Header: { ClientTag: randomUUID(), Url: url },
+				}) + '\n',
+			)
+		}
+		let ticks = 0
+		ping = setInterval(() => {
+			if (++ticks % 10 === 0) {
+				// Reconcile the eleven enrolled lights even if the stream missed a delta.
+				for (const id of officeIds) read('/zone/' + id + '/status')
+			} else read('/server/1/status/ping')
+		}, 30000)
+		while (!socket.destroyed) {
+			const line = await readNextLine(socket, 65000)
+			if (!line) break
+			watchdog.refresh()
+			handle(JSON.parse(line) as LeapResponse)
+		}
+	} finally {
+		clearInterval(ping)
+		clearTimeout(watchdog)
+		socket.destroy()
 	}
 }

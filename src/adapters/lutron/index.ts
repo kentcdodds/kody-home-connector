@@ -15,10 +15,12 @@ import {
 	setMockLutronZoneWhiteTuning,
 	validateMockLutronCredentials,
 } from './mock-driver.ts'
+import { createOfficeWatch, officeProcessor } from './office.ts'
 import { scanLutronProcessors } from './discovery.ts'
 import {
 	authenticateLutronProcessor,
 	loadLutronInventory,
+	listenOffice,
 	normalizeLutronZoneId,
 	pressLutronButton,
 	isLutronExpectedClientError,
@@ -88,6 +90,14 @@ export function createLutronAdapter(input: {
 	state: HomeConnectorState
 	storage: HomeConnectorStorage
 }) {
+	const office = createOfficeWatch(async (report, ready) => {
+		const p = await requireLutronProcessor(
+			input.storage,
+			input.config.homeConnectorId,
+			officeProcessor,
+		)
+		await listenOffice(p, requireLutronCredentials(p), report, ready)
+	})
 	function listProcessors() {
 		return listLutronPublicProcessors(
 			input.storage,
@@ -225,6 +235,11 @@ export function createLutronAdapter(input: {
 					processorId,
 				),
 			)
+		},
+		officeInventory(processorId: string) {
+			if (processorId !== officeProcessor || input.config.mocksEnabled)
+				throw Error('Office monitor unavailable')
+			return office()
 		},
 		async getInventory(processorId: string) {
 			const processor = await requireLutronProcessor(
