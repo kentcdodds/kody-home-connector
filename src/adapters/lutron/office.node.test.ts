@@ -1,6 +1,6 @@
 import { test, expect, vi } from 'vitest'
-import { createOfficeWatch, officeIds, officeNotifier } from './office.ts'
-import { createPublicKey, verify } from 'node:crypto'
+import { createOfficeWatch, officeIds } from './office.ts'
+import { deliver } from './reporter.ts'
 
 test('one connection, Office only, merged changes, no stale data after disconnect', async () => {
 	vi.useFakeTimers()
@@ -17,7 +17,7 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 					end = resolve
 				})
 			},
-			{ notify, verifyKey: 'test' },
+			{ notify },
 		)
 		expect(read().zones).toHaveLength(11)
 		await vi.advanceTimersByTimeAsync(200)
@@ -39,32 +39,20 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 		vi.useRealTimers()
 	}
 })
-test('only signs refresh timestamps for the configured HTTPS destination', async () => {
-	const delivery = officeNotifier()
-	const request = vi.fn(
-		async (_url: string, _init: RequestInit) =>
-			new Response(null, { status: 204 }),
+test('requires the inner app response and pins the destination', async () => {
+	const request = vi.fn(async (_url: string, _init: RequestInit) =>
+		Response.json({ status: 403 }),
 	)
 	vi.stubGlobal('fetch', request)
 	try {
-		expect(await delivery.notify()).toBe(204)
+		expect(await deliver('fixture', { kind: 'connection' })).toBe(403)
 		const [url, init] = request.mock.calls[0]!
-		expect(url).toBe('https://desk-frame--kentcdodds.kody.run/api/office-event')
-		expect(init.body).toBeUndefined()
-		const headers = new Headers(init.headers)
-		const key = createPublicKey({
-			key: Buffer.from(delivery.verifyKey, 'base64'),
-			type: 'spki',
-			format: 'der',
+		expect(url).toBe('https://api.kody.codes/v1/apps/fetch')
+		expect(init.redirect).toBe('error')
+		expect(JSON.parse(String(init.body))).toMatchObject({
+			app: '@kentcdodds/lutron',
+			path: '/report',
 		})
-		expect(
-			verify(
-				'sha256',
-				Buffer.from('desk-refresh:' + headers.get('x-office-time')),
-				{ key, dsaEncoding: 'ieee-p1363' },
-				Buffer.from(headers.get('x-office-signature')!, 'base64'),
-			),
-		).toBe(true)
 	} finally {
 		vi.unstubAllGlobals()
 	}

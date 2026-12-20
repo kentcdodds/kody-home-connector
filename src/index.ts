@@ -161,6 +161,7 @@ export async function createHomeConnectorApp() {
 
 export async function startHomeConnectorApp() {
 	const app = await createHomeConnectorApp()
+	await app.lutron.startLighting()
 	updateConnectionState(app.state, { listening: true })
 	app.logger.info(
 		'server.mcp.ready',

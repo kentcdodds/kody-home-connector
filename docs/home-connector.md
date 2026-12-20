@@ -1275,14 +1275,16 @@ Lutron handlers in the same style as the Roku mocks:
 That lets the adapter, MCP surface, and admin routes run in local development
 and tests without needing physical local-network devices.
 
-### Office lighting stream
+### Lutron lighting events
 
-The optional `scope: "office"` on `lutron_get_inventory` starts one LEAP
-subscription on the enrolled processor. It verifies area membership and projects
-only the eleven enrolled lights. Ordinary inventory calls are unchanged. The
-connector reconciles individual levels every five minutes and reconnects after a
-broken stream. The authenticated MCP result includes the process public key,
-delivery status and update count. The desk snapshot job pins that public key.
-Only signed refresh timestamps are POSTed to the fixed desk endpoint. A restart
-creates a new signing key, so delivery retries until the next snapshot refresh.
-No command or room state is accepted from the webhook.
+On startup the enrolled processor streams verified lighting zones over LEAP. The
+connector reconciles levels every five minutes. The optional office scope on
+lutron_get_inventory projects only eleven Office lights and stream health.
+Changes go to the private @kentcdodds/lutron app via Kody appFetch. No consumer
+address, control grant, or Kody package execution grant is needed.
+
+For setup and rotation call lutron_configure_reporter with no arguments, encrypt
+a dedicated app-only reporter token with the returned base64 SPKI key using
+RSA-OAEP SHA256, and submit the base64 ciphertext as sealed. A successful
+no-change report is required before replacing the encrypted local setting.
+Rotate before the Kody token expires.

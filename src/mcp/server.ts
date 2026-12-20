@@ -1978,6 +1978,22 @@ export function createHomeConnectorMcpServer(input: {
 
 	registerTool(
 		{
+			name: 'lutron_configure_reporter',
+			title: 'Configure Lutron event reporting',
+			description:
+				'Request a one-use RSA-OAEP SHA256 public key, then submit only the sealed app-only reporter token. Never submit plaintext.',
+			...buildToolInputSchema({ sealed: z.string().length(512).optional() }),
+			annotations: { readOnlyHint: false },
+		},
+		async (args) => ({
+			content: [{ type: 'text', text: 'Lutron reporter provisioning' }],
+			structuredContent: await lutron.configureReporter(
+				args['sealed'] as string | undefined,
+			),
+		}),
+	)
+	registerTool(
+		{
 			name: 'lutron_get_inventory',
 			title: 'Get Lutron Inventory',
 			description:

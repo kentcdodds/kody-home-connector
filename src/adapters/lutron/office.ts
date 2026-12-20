@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { LutronZoneStatus } from './types.ts'
 
 export const officeProcessor = 'lutron-192-168-0-41'
@@ -17,122 +17,137 @@ export const officeIds = new Set([
 ])
 type Status = Pick<LutronZoneStatus, 'level' | 'switchedLevel'>
 type Report = (id: string, status: Status) => void
-type Listen = (report: Report, ready: () => void) => Promise<void>
-
-// A fixed destination, never supplied by a tool caller. Only a timestamped
-// invalidation leaves the connector. The verification key travels over MCP.
-export function officeNotifier() {
-	const { publicKey, privateKey } = generateKeyPairSync('ec', {
-		namedCurve: 'prime256v1',
-	})
-	return {
-		verifyKey: publicKey
-			.export({ format: 'der', type: 'spki' })
-			.toString('base64'),
-		async notify() {
-			const stamp = String(Date.now())
-			const signature = sign('sha256', Buffer.from('desk-refresh:' + stamp), {
-				key: privateKey,
-				dsaEncoding: 'ieee-p1363',
-			}).toString('base64')
-			const response = await fetch(
-				'https://desk-frame--kentcdodds.kody.run/api/office-event',
-				{
-					method: 'POST',
-					redirect: 'error',
-					signal: AbortSignal.timeout(8000),
-					headers: { 'x-office-time': stamp, 'x-office-signature': signature },
-				},
-			)
-			await response.body?.cancel()
-			return response.status
-		},
-	}
-}
-
-export function createOfficeWatch(listen: Listen, delivery = officeNotifier()) {
+export const groups = [
+	['32', 'Office', officeIds],
+	['967', 'Exterior Lights', new Set(['1061', '1082', '1508'])],
+	['1210', 'Apartment', new Set(['1231'])],
+	['1240', 'Basement Family Rm', new Set(['1261'])],
+] as const
+export const sceneIds = new Set(['329', '333', '369'])
+const allowed = new Set(groups.flatMap(([, , ids]) => [...ids]))
+type Listen = (
+	report: Report,
+	ready: () => void,
+	scene: (id: string) => void,
+) => Promise<void>
+type Payload = Record<string, unknown>
+export function createOfficeWatch(
+	listen: Listen,
+	delivery: { notify: (payload: Payload) => Promise<number> },
+) {
 	const values = new Map<string, Status>()
 	let running = false,
 		subscribed = false,
-		lastRead = 0,
 		lastPush = 0,
 		lastStatus = 0,
 		updates = 0,
-		reconnects = 0
+		reconnects = 0,
+		lastError = ''
 	let scheduled: NodeJS.Timeout | undefined
-	let sequence = 0
-	let lastError = ''
-
-	function push(delay = 120) {
-		clearTimeout(scheduled)
-		const current = ++sequence
-		scheduled = setTimeout(async () => {
-			const status = await delivery.notify().catch(() => 0)
-			if (current !== sequence) return
+	let before: Record<string, number> | undefined
+	let sending = false
+	const pending: Payload[] = []
+	async function drain() {
+		if (sending) return
+		sending = true
+		while (pending.length) {
+			const item = pending[0]!
+			const status = await delivery.notify(item).catch(() => 0)
 			lastStatus = status
 			if (status === 204) lastPush = Date.now()
-			else if (subscribed && Date.now() - lastRead < 900000)
-				push(status === 401 ? 30000 : 5000)
-		}, delay)
-		scheduled.unref()
+			else if (
+				Date.now() - Number(item['at']) < 90000 &&
+				pending.length === 1
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 5000).unref())
+				continue
+			}
+			if (pending[0] === item) pending.shift()
+		}
+		sending = false
+	}
+	function emit(fields: Payload) {
+		if (pending.length >= 32) pending.shift()
+		pending.push({ ...fields, at: Date.now(), id: randomUUID() })
+		void drain()
+	}
+	function levels() {
+		const result: Record<string, number> = {}
+		for (const [id, s] of values) {
+			const n =
+				s.level ??
+				(s.switchedLevel === 'On' ? 100 : s.switchedLevel === 'Off' ? 0 : null)
+			if (n != null) result[id] = n
+		}
+		return result
+	}
+	function flush() {
+		clearTimeout(scheduled)
+		if (before) emit({ kind: 'levels', before, after: levels() })
+		before = undefined
 	}
 	function report(id: string, status: Status) {
-		if (!officeIds.has(id)) return
+		if (!allowed.has(id)) return
 		const prior = values.get(id)
-		values.set(id, status)
 		if (
 			subscribed &&
-			(prior?.level !== status.level ||
-				prior?.switchedLevel !== status.switchedLevel)
+			prior &&
+			(prior.level !== status.level ||
+				prior.switchedLevel !== status.switchedLevel)
 		) {
 			updates++
-			push()
+			if (!before) {
+				before = levels()
+				scheduled = setTimeout(flush, 120).unref()
+			}
 		}
+		values.set(id, status)
 	}
 	async function run() {
 		if (running) return
 		running = true
-		while (Date.now() - lastRead < 900000) {
-			values.clear()
+		for (;;) {
 			try {
-				await listen(report, () => {
-					lastError = ''
-					subscribed = true
-					push()
-				})
+				await listen(
+					report,
+					() => {
+						lastError = ''
+						subscribed = true
+						emit({ kind: 'connection', connected: true })
+					},
+					(buttonId) => {
+						if (subscribed && sceneIds.has(buttonId))
+							emit({ kind: 'scene', buttonId })
+					},
+				)
 			} catch (error) {
-				lastError =
-					error instanceof Error &&
-					['Office not found', 'Office mapping changed'].includes(error.message)
-						? error.message
-						: error instanceof Error
-							? error.name
-							: 'Disconnected'
-				// A failed or incomplete subscription never supplies a dark reading.
+				lastError = error instanceof Error ? error.name : 'Disconnected'
 			}
+			flush()
+			if (subscribed) emit({ kind: 'connection', connected: false })
 			subscribed = false
+			lastStatus = 0
 			values.clear()
 			reconnects++
 			await new Promise((resolve) => setTimeout(resolve, 15000).unref())
 		}
-		running = false
 	}
-	return () => {
-		lastRead = Date.now()
+	function read() {
 		void run()
 		return {
 			zones: subscribed
-				? [...values].map(([zoneId, status]) => ({
-						processorId: officeProcessor,
-						areaId: '32',
-						areaName: 'Office',
-						zoneId,
-						status,
-					}))
+				? [...values]
+						.filter(([id]) => officeIds.has(id))
+						.map(([zoneId, status]) => ({
+							processorId: officeProcessor,
+							areaId: '32',
+							areaName: 'Office',
+							zoneId,
+							status,
+						}))
 				: [],
 			watch: {
 				subscribed,
-				verifyKey: delivery.verifyKey,
 				lastError,
 				lastPush,
 				lastStatus,
@@ -141,4 +156,9 @@ export function createOfficeWatch(listen: Listen, delivery = officeNotifier()) {
 			},
 		}
 	}
+	return Object.assign(read, {
+		announce() {
+			if (subscribed) emit({ kind: 'connection', connected: true })
+		},
+	})
 }

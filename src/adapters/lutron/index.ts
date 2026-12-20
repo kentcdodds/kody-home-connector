@@ -1,3 +1,4 @@
+import { createReporter } from './reporter.ts'
 import { type HomeConnectorConfig } from '../../config.ts'
 import { type HomeConnectorState } from '../../state.ts'
 import { type HomeConnectorStorage } from '../../storage/index.ts'
@@ -90,14 +91,15 @@ export function createLutronAdapter(input: {
 	state: HomeConnectorState
 	storage: HomeConnectorStorage
 }) {
-	const office = createOfficeWatch(async (report, ready) => {
+	const reporter = createReporter(input.storage, input.config.homeConnectorId)
+	const office = createOfficeWatch(async (report, ready, scene) => {
 		const p = await requireLutronProcessor(
 			input.storage,
 			input.config.homeConnectorId,
 			officeProcessor,
 		)
-		await listenOffice(p, requireLutronCredentials(p), report, ready)
-	})
+		await listenOffice(p, requireLutronCredentials(p), report, ready, scene)
+	}, reporter)
 	function listProcessors() {
 		return listLutronPublicProcessors(
 			input.storage,
@@ -235,6 +237,18 @@ export function createLutronAdapter(input: {
 					processorId,
 				),
 			)
+		},
+		async startLighting() {
+			if (
+				!input.config.mocksEnabled &&
+				(await listProcessors()).some((p) => p.processorId === officeProcessor)
+			)
+				office()
+		},
+		async configureReporter(sealed?: string) {
+			const result = await reporter.configure(sealed)
+			if (result.configured) office.announce()
+			return result
 		},
 		officeInventory(processorId: string) {
 			if (processorId !== officeProcessor || input.config.mocksEnabled)

@@ -1,5 +1,5 @@
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
-import { officeIds } from './office.ts'
+import { groups, sceneIds } from './office.ts'
 import { randomUUID } from 'node:crypto'
 import {
 	type LutronArea,
@@ -1304,6 +1304,7 @@ export async function listenOffice(
 		status: Pick<LutronZoneStatus, 'level' | 'switchedLevel'>,
 	) => void,
 	ready: () => void,
+	scene: (id: string) => void,
 ) {
 	const socket = await createTlsSocket({
 		host: processor.address ?? processor.host,
@@ -1327,23 +1328,29 @@ export async function listenOffice(
 			}),
 			'login',
 		)
-		const area = await sendLeapMessage(socket, {
-			communiqueType: 'ReadRequest',
-			url: '/area/32',
-		})
-		if ((area.Body?.Area as { Name?: string })?.Name !== 'Office')
-			throw Error('Office not found')
-		const zones = await sendLeapMessage(socket, {
-			communiqueType: 'ReadRequest',
-			url: '/area/32/associatedzone',
-		})
-		const members = new Set(
-			((zones.Body?.Zones as { href: string }[] | undefined) ?? []).map(
-				(z) => z.href,
-			),
-		)
-		for (const id of officeIds) {
-			if (!members.has('/zone/' + id)) throw Error('Office mapping changed')
+		const members = new Set<string>()
+		for (const [areaId, name, ids] of groups) {
+			const area = await sendLeapMessage(socket, {
+				communiqueType: 'ReadRequest',
+				url: '/area/' + areaId,
+			})
+			const zones = await sendLeapMessage(socket, {
+				communiqueType: 'ReadRequest',
+				url: '/area/' + areaId + '/associatedzone',
+			})
+			const actual = new Set(
+				((zones.Body?.Zones as { href: string }[] | undefined) ?? []).map(
+					(z) => z.href,
+				),
+			)
+			if (
+				(area.Body?.Area as { Name?: string })?.Name !== name ||
+				[...ids].some((id) => !actual.has('/zone/' + id))
+			) {
+				if (areaId === '32') throw Error('Office mapping changed')
+				continue
+			}
+			for (const id of ids) members.add('/zone/' + id)
 		}
 		const initial = await sendLeapMessage(socket, {
 			communiqueType: 'SubscribeRequest',
@@ -1351,6 +1358,16 @@ export async function listenOffice(
 		})
 		assertSuccessfulResponse(initial, 'subscribe')
 		function handle(response: LeapResponse) {
+			const button = response.Body?.ButtonStatus as
+				| { Button?: { href?: string }; ButtonEvent?: { EventType?: string } }
+				| undefined
+			if (
+				response.CommuniqueType === 'ReadResponse' &&
+				button?.ButtonEvent?.EventType === 'Press'
+			) {
+				const id = button.Button?.href?.match(/^\/button\/(\d+)$/)?.[1]
+				if (id && sceneIds.has(id)) scene(id)
+			}
 			// QSX firmware can return individual ZoneStatus bodies or a batch.
 			const batch = response.Body?.ZoneStatuses
 			const rows: unknown[] = Array.isArray(batch)
@@ -1366,7 +1383,7 @@ export async function listenOffice(
 				)?.replace(/\/status$/, '')
 				if (!href || !members.has(href)) continue
 				const id = extractResourceId(href)
-				if (!officeIds.has(id)) continue
+
 				const mapped = mapZoneStatus({ Body: { ZoneStatus: status } })
 				if (mapped)
 					report(id, {
@@ -1378,10 +1395,10 @@ export async function listenOffice(
 		handle(initial)
 		ready()
 		watchdog = setTimeout(() => socket.destroy(), 75000)
-		function read(url: string) {
+		function read(url: string, type = 'ReadRequest') {
 			socket.write(
 				JSON.stringify({
-					CommuniqueType: 'ReadRequest',
+					CommuniqueType: type,
 					Header: { ClientTag: randomUUID(), Url: url },
 				}) + '\n',
 			)
@@ -1389,12 +1406,14 @@ export async function listenOffice(
 		// A QSX subscription acknowledgement can have no initial values.
 		// Request the baseline after subscribing so changes during startup arrive
 		// on the same stream in processor order.
-		for (const id of officeIds) read('/zone/' + id + '/status')
+		for (const href of members) read(href + '/status')
+		for (const id of sceneIds)
+			read('/button/' + id + '/status/event', 'SubscribeRequest')
 		let ticks = 0
 		ping = setInterval(() => {
 			if (++ticks % 10 === 0) {
-				// Reconcile the eleven enrolled lights even if the stream missed a delta.
-				for (const id of officeIds) read('/zone/' + id + '/status')
+				// Reconcile enrolled lights even if the stream missed a delta.
+				for (const href of members) read(href + '/status')
 			} else read('/server/1/status/ping')
 		}, 30000)
 		while (!socket.destroyed) {
