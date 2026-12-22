@@ -1,19 +1,28 @@
 # Home connector Docker / NAS deploy
 
 Production image: `kentcdodds/kody-home-connector` (`latest` plus
-`sha-<short>`). After **Publish Home Connector** succeeds on `main`, pull
-`latest` on the Synology NAS (`192.168.1.234`) and restart with the start script
-next to `/volume1/docker/`. Keep the existing host data volume
-(`HOST_DATA_PATH`, default `/volume1/docker/kody-home-connector`) mounted at
-`/data/home-connector`. OAuth authorization codes, refresh tokens, and hashed
-access tokens live in that SQLite file. Image recreate (`docker rm` +
+`sha-<short>`). After **Publish Home Connector** succeeds on `main`, update the
+Synology NAS (`192.168.1.234`) with the command below. Keep the existing host
+data volume (`HOST_DATA_PATH`, default `/volume1/docker/kody-home-connector`)
+mounted at `/data/home-connector`. OAuth authorization codes, refresh tokens,
+and hashed access tokens live in that SQLite file. Image recreate (`docker rm` +
 `docker run`) does **not** invalidate Kody's tokens when this mount is
 unchanged. Omitting the volume, or using a `HOME_CONNECTOR_DB_PATH` inside the
 container filesystem, wipes the OAuth store and forces interactive reauth.
 Tokens are opaque hashes, not JWTs, so there is no signing key to carry across
 deploys.
 
-## One-time: enable NAS container updates (docker.sock)
+## Update the NAS
+
+```bash
+kody execute --org kentcdodds --context family-vault --invoke kody:@kentcdodds/kody-home-connector/update --json
+```
+
+This runs the start script on the NAS through `kody-docker-helper`, then
+confirms the new commit is served. The connector container needs no Docker
+access.
+
+## Alternative, not enabled: NAS container updates (docker.sock)
 
 Agents can pull allowlisted **main** images and recreate containers
 (`home-connector` → `kentcdodds/kody-home-connector:latest`, `mediarss` →

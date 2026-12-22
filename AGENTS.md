@@ -9,6 +9,22 @@ Useful checks:
 - `npm run format:check`
 - `npm run validate`
 
+## Update the house
+
+Merging to `main` publishes the Docker image but does not update the NAS. When
+asked to update or deploy, wait for **Publish Home Connector** to finish, then
+run:
+
+```bash
+kody execute --org kentcdodds --context family-vault --invoke kody:@kentcdodds/kody-home-connector/update --json
+```
+
+It installs the latest `main`, confirms it is served, and does nothing if the
+house is already current. Devices drop out for under a minute. No SSH, DSM, or
+docker.sock mount is needed.
+
+## About this repo
+
 This repo contains the local-network `home` remote connector for Kody. Shared
 remote connector protocol helpers come from `@kody-bot/connector-kit`.
 
