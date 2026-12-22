@@ -144,8 +144,24 @@ export async function postVenstarSettings(
 	if (payload.away != null) mappedPayload['away'] = payload.away
 	if (payload.schedule != null) mappedPayload['schedule'] = payload.schedule
 	if (payload.tempunits != null) mappedPayload['tempunits'] = payload.tempunits
-	if (payload.humidify != null) mappedPayload['hum'] = payload.humidify
-	if (payload.dehumidify != null) mappedPayload['dehum'] = payload.dehumidify
+	// Venstar reports measured humidity in hum. Only *_setpoint changes a target.
+	// https://developer.venstar.com/documentation/#settings
+	if (payload.humidify != null) {
+		const value = payload.humidify
+		if (!Number.isInteger(value) || value < 0 || value > 60)
+			throw new RangeError(
+				'Humidify target must be a whole percentage from 0 to 60.',
+			)
+		mappedPayload['hum_setpoint'] = value
+	}
+	if (payload.dehumidify != null) {
+		const value = payload.dehumidify
+		if (!Number.isInteger(value) || value < 25 || value > 99)
+			throw new RangeError(
+				'Dehumidify target must be a whole percentage from 25 to 99.',
+			)
+		mappedPayload['dehum_setpoint'] = value
+	}
 	const response = await fetchWithTimeout({
 		url: buildThermostatUrl(thermostat, '/settings'),
 		label: 'Venstar settings request',

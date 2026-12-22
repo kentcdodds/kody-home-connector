@@ -63,9 +63,11 @@ export const venstarHandlers = [
 			...(params.has('schedule')
 				? { schedule: Number(params.get('schedule')) }
 				: {}),
-			...(params.has('hum') ? { humidify: Number(params.get('hum')) } : {}),
-			...(params.has('dehum')
-				? { dehumidify: Number(params.get('dehum')) }
+			...(params.has('hum_setpoint')
+				? { humidify: Number(params.get('hum_setpoint')) }
+				: {}),
+			...(params.has('dehum_setpoint')
+				? { dehumidify: Number(params.get('dehum_setpoint')) }
 				: {}),
 			...(params.has('tempunits')
 				? { tempunits: Number(params.get('tempunits')) }

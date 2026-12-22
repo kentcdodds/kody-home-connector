@@ -29,6 +29,8 @@ const defaultInfo: VenstarInfoResponse = {
 	heattemp: 68,
 	cooltemp: 74,
 	humidity: 41,
+	hum_setpoint: 30,
+	dehum_setpoint: 65,
 	schedule: 1,
 	away: 0,
 	setpointdelta: 2,
@@ -145,20 +147,10 @@ export function applyMockVenstarSettings(
 		...(request.away == null ? {} : { away: request.away }),
 		...(request.schedule == null ? {} : { schedule: request.schedule }),
 		...(request.tempunits == null ? {} : { tempunits: request.tempunits }),
-	}
-	state.sensors = {
-		...state.sensors,
-		sensors: state.sensors.sensors.map((sensor, index) =>
-			index === 0
-				? {
-						...sensor,
-						hum:
-							typeof request.humidify === 'number'
-								? request.humidify
-								: sensor.hum,
-					}
-				: sensor,
-		),
+		...(request.humidify == null ? {} : { hum_setpoint: request.humidify }),
+		...(request.dehumidify == null
+			? {}
+			: { dehum_setpoint: request.dehumidify }),
 	}
 	return {
 		success: true,
