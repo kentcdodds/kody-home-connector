@@ -7,6 +7,9 @@ export type VenstarInfoResponse = {
 	heattemp: number
 	cooltemp: number
 	humidity?: number
+	hum?: number
+	hum_setpoint?: number
+	dehum_setpoint?: number
 	setpointdelta?: number
 	schedule?: number
 	away?: number

@@ -1428,8 +1428,8 @@ export function createHomeConnectorMcpServer(input: {
 						thermostat: z.string().min(1).optional(),
 						away: z.number().int().min(0).max(1).optional(),
 						schedule: z.number().int().min(0).max(1).optional(),
-						humidify: z.number().int().optional(),
-						dehumidify: z.number().int().optional(),
+						humidify: z.number().int().min(0).max(60).optional(),
+						dehumidify: z.number().int().min(25).max(99).optional(),
 						tempunits: z.number().int().min(0).max(1).optional(),
 					})
 					.refine(
