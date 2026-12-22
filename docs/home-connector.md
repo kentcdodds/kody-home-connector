@@ -445,15 +445,14 @@ app and retry.
 This connector is not deployed by merging the PR. **Publish Home Connector**
 runs tests on every pull request. Image push happens on `main` (moves `latest`
 plus `sha-<short>`) or via **workflow_dispatch** on a branch (`sha-<short>` only
-— does not move prod `latest`). Prod today is `sha-f7134d6`. After merge to
-`main`:
+— does not move prod `latest`). After merge to `main`:
 
 1. GitHub Actions workflow **Publish Home Connector** tests, then pushes
    `kentcdodds/kody-home-connector:latest` (and a `sha-` tag) to Docker Hub.
-2. On the Synology NAS (`192.168.1.234`), Howie/Patch pull the new image and
-   restart the container with the existing `start-kody-home-connector.sh` next
-   to `/volume1/docker/` (see `scripts/nas/README.md` and `docker/README.md`).
-   Mount `/volume1/media/audio/audiobooks` RW at `/media/audiobooks`. Cloudflare
+2. Run the one-command update in [`AGENTS.md`](../AGENTS.md#update-the-house).
+   It runs the existing `/volume1/docker/start-kody-home-connector.sh` on the
+   Synology NAS (`192.168.1.234`) and confirms the new commit is served. Mount
+   `/volume1/media/audio/audiobooks` RW at `/media/audiobooks`. Cloudflare
    already tunnels `kody-home.doddsfamily.us` → `http://192.168.1.234:4040`.
 3. Startup applies pending SQLite migrations automatically (`pjlink_projectors`,
    `sony_ircc_players`, …).
@@ -1179,6 +1178,10 @@ SQLite migrations have no cross-process lock, so run the CLI while the connector
 is stopped.
 
 ## NAS container updates (MediaRSS + self-update)
+
+To update this connector, use the one-command update in
+[`AGENTS.md`](../AGENTS.md#update-the-house). It needs none of the setup below.
+The tools in this section are an alternative that is not enabled on the NAS.
 
 After the one-time docker.sock mount (exact steps in `docker/README.md`), agents
 can deploy merged **main** images on the Synology NAS without SSH:
