@@ -1260,7 +1260,11 @@ export function createSonosAdapter(input: {
 				}
 			let host = player.host
 			if (expectedHost && expectedHost !== host) {
-				const members = (await listGroups())
+				const other = (await getAdoptedPlayers()).find(
+					(p) =>
+						p.playerId !== playerId && p.householdId === player.householdId,
+				)
+				const members = (await listGroups(other?.playerId ?? playerId))
 					.flatMap((group) => group.members)
 					.filter((m) => m.udn === player.udn && m.playerId === playerId)
 				if (members.length !== 1 || members[0].clipHost !== expectedHost)
@@ -1273,7 +1277,16 @@ export function createSonosAdapter(input: {
 			return await listPlayersWithGroups()
 		},
 		async listGroups(playerId?: string) {
-			return await listGroups(playerId)
+			try {
+				return await listGroups(playerId)
+			} catch (error) {
+				// Only the read may use a second known household member after DHCP churn.
+				if (playerId) throw error
+				const [first, ...rest] = await getAdoptedPlayers()
+				const backup = rest.find((p) => p.householdId === first?.householdId)
+				if (!backup) throw error
+				return await listGroups(backup.playerId)
+			}
 		},
 		async adoptPlayer(playerId: string) {
 			const player = await adoptSonosPlayer(

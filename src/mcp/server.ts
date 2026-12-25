@@ -3617,7 +3617,7 @@ export function createHomeConnectorMcpServer(input: {
 							...common,
 							uri: clipUri,
 							volume: z.number().int().min(1).max(100),
-							name: z.string().min(1).max(80).optional(),
+							name: z.string().min(1).max(64).optional(),
 						})),
 				annotations: { readOnlyHint: false, idempotentHint: false },
 			},

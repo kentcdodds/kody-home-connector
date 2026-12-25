@@ -1,3 +1,4 @@
+import { TLSSocket } from 'node:tls'
 import { isIPv4 } from 'node:net'
 import WebSocket from 'ws'
 import { z } from 'zod'
@@ -35,15 +36,36 @@ export type ClipResult =
 	| { state: 'accepted'; clipId: string }
 	| { state: 'unsupported' | 'unreachable' | 'unknown' | 'rejected' }
 
-function connect(url: string) {
+// Pin on first use for this connector process. Sonos identifies the player
+// by a URI SAN, not the common name or an IP-address SAN.
+const pins = new Map<string, string>()
+function connect(url: string, playerId: string) {
 	// Sonos serves self-signed certificates. Scope this exception to a stored
 	// LAN destination and verify its advertised URL and UDN before any write.
-	return new WebSocket(url, 'v1.api.smartspeaker.audio', {
+	const ws = new WebSocket(url, 'v1.api.smartspeaker.audio', {
 		rejectUnauthorized: false,
 		headers: { 'X-Sonos-Api-Key': '123e4567-e89b-12d3-a456-426655440000' },
 		maxPayload: 1024 * 1024,
 		followRedirects: false,
 	})
+	ws.once('upgrade', (response) => {
+		const socket = response.socket
+		const cert =
+			socket instanceof TLSSocket ? socket.getPeerCertificate() : undefined
+		const pin = pins.get(playerId)
+		if (
+			!cert?.fingerprint256 ||
+			!cert.subjectaltname
+				?.split(', ')
+				.includes('URI:urn:sonos:udn:' + playerId) ||
+			(pin && pin !== cert.fingerprint256)
+		) {
+			ws.terminate()
+			return
+		}
+		pins.set(playerId, cert.fingerprint256)
+	})
+	return ws
 }
 
 export async function audioClip(
@@ -58,7 +80,7 @@ export async function audioClip(
 		return { state: 'unreachable' }
 	const url = 'wss://' + host + ':1443/websocket/api'
 	return new Promise((resolve) => {
-		const ws = open(url)
+		const ws = open(url, playerId)
 		let stage: 'identity' | 'groups' | 'write' = 'identity'
 		let done = false
 		function finish(result: ClipResult) {
