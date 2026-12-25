@@ -521,6 +521,9 @@ export async function getSonosGroupsLive(input: {
 				udn: memberUdn.startsWith('uuid:') ? memberUdn : `uuid:${memberUdn}`,
 				roomName,
 				host: player?.host ?? new URL(location).hostname,
+				...(player && new URL(location).hostname !== player.host
+					? { clipHost: new URL(location).hostname }
+					: {}),
 				coordinator: memberUdn === coordinatorId,
 				audioInputSupported: player?.audioInputSupported ?? false,
 			})

@@ -101,6 +101,7 @@ export type SonosGroupMember = {
 	udn: string
 	roomName: string
 	host: string | null
+	clipHost?: string
 	coordinator: boolean
 	audioInputSupported: boolean
 }

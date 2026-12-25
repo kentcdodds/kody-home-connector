@@ -1,3 +1,4 @@
+import { audioClip, type ClipRequest, type ClipResult } from './clips.ts'
 import { type HomeConnectorConfig } from '../../config.ts'
 import { type HomeConnectorErrorCaptureContext } from '../../sentry.ts'
 import { type HomeConnectorState } from '../../state.ts'
@@ -1242,6 +1243,31 @@ export function createSonosAdapter(input: {
 				input.config.homeConnectorId,
 				result.players,
 			)
+		},
+		async clip(
+			playerId: string,
+			request: ClipRequest,
+			expectedHost?: string,
+		): Promise<ClipResult> {
+			const player = (await getKnownPlayers()).find(
+				(p) => p.playerId === playerId,
+			)
+			if (!player) return { state: 'unreachable' }
+			if (input.config.mocksEnabled && isMockSonosHost(player.host))
+				return {
+					state: 'accepted',
+					clipId: 'clipId' in request ? request.clipId : 'mock-clip',
+				}
+			let host = player.host
+			if (expectedHost && expectedHost !== host) {
+				const members = (await listGroups())
+					.flatMap((group) => group.members)
+					.filter((m) => m.udn === player.udn && m.playerId === playerId)
+				if (members.length !== 1 || members[0].clipHost !== expectedHost)
+					return { state: 'unreachable' }
+				host = expectedHost
+			}
+			return audioClip(host, player.udn, request)
 		},
 		async listPlayers() {
 			return await listPlayersWithGroups()
