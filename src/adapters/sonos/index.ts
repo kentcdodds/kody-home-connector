@@ -1,3 +1,4 @@
+import { audioClip, type ClipRequest, type ClipResult } from './clips.ts'
 import { type HomeConnectorConfig } from '../../config.ts'
 import { type HomeConnectorErrorCaptureContext } from '../../sentry.ts'
 import { type HomeConnectorState } from '../../state.ts'
@@ -1243,11 +1244,49 @@ export function createSonosAdapter(input: {
 				result.players,
 			)
 		},
+		async clip(
+			playerId: string,
+			request: ClipRequest,
+			expectedHost?: string,
+		): Promise<ClipResult> {
+			const player = (await getKnownPlayers()).find(
+				(p) => p.playerId === playerId,
+			)
+			if (!player) return { state: 'unreachable' }
+			if (input.config.mocksEnabled && isMockSonosHost(player.host))
+				return {
+					state: 'accepted',
+					clipId: 'clipId' in request ? request.clipId : 'mock-clip',
+				}
+			let host = player.host
+			if (expectedHost && expectedHost !== host) {
+				const other = (await getAdoptedPlayers()).find(
+					(p) =>
+						p.playerId !== playerId && p.householdId === player.householdId,
+				)
+				const members = (await listGroups(other?.playerId ?? playerId))
+					.flatMap((group) => group.members)
+					.filter((m) => m.udn === player.udn && m.playerId === playerId)
+				if (members.length !== 1 || members[0].clipHost !== expectedHost)
+					return { state: 'unreachable' }
+				host = expectedHost
+			}
+			return audioClip(host, player.udn, request)
+		},
 		async listPlayers() {
 			return await listPlayersWithGroups()
 		},
 		async listGroups(playerId?: string) {
-			return await listGroups(playerId)
+			try {
+				return await listGroups(playerId)
+			} catch (error) {
+				// Only the read may use a second known household member after DHCP churn.
+				if (playerId) throw error
+				const [first, ...rest] = await getAdoptedPlayers()
+				const backup = rest.find((p) => p.householdId === first?.householdId)
+				if (!backup) throw error
+				return await listGroups(backup.playerId)
+			}
 		},
 		async adoptPlayer(playerId: string) {
 			const player = await adoptSonosPlayer(

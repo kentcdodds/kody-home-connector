@@ -1,3 +1,4 @@
+import { clipUri, clipId } from '../adapters/sonos/clips.ts'
 import * as Sentry from '@sentry/node'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
@@ -2708,7 +2709,7 @@ export function createHomeConnectorMcpServer(input: {
 									`- ${group.groupId}: ${group.members.map((member) => member.roomName).join(', ')}`,
 							)
 							.join('\n'),
-				{ groups },
+				{ groups, audioClips: true },
 			)
 		},
 	)
@@ -3599,6 +3600,47 @@ export function createHomeConnectorMcpServer(input: {
 		)
 	}
 
+	for (const cancel of [false, true]) {
+		const common = {
+			playerId: z.string().min(1),
+			expectedHost: z.string().optional(),
+		}
+		registerTool(
+			{
+				name: cancel ? 'sonos_cancel_audio_clip' : 'sonos_play_audio_clip',
+				title: cancel ? 'Cancel Sonos audio clip' : 'Play Sonos audio clip',
+				description:
+					'One known player only. Accepted does not confirm playback. Never retry an uncertain result.',
+				...(cancel
+					? buildToolInputSchema({ ...common, clipId })
+					: buildToolInputSchema({
+							...common,
+							uri: clipUri,
+							volume: z.number().int().min(1).max(100),
+							name: z.string().min(1).max(64).optional(),
+						})),
+				annotations: { readOnlyHint: false, idempotentHint: false },
+			},
+			async (args) => {
+				const playerId = String(args['playerId'])
+				const result = await sonos.clip(
+					playerId,
+					cancel
+						? { clipId: String(args['clipId']) }
+						: {
+								uri: String(args['uri']),
+								volume: Number(args['volume']),
+								name: args['name'] as string | undefined,
+							},
+					args['expectedHost'] as string | undefined,
+				)
+				return structuredTextResult('Sonos clip request: ' + result.state, {
+					playerId,
+					...result,
+				})
+			},
+		)
+	}
 	registerTool(
 		{
 			name: 'sonos_play_uri',
