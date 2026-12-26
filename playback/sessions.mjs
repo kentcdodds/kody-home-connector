@@ -45,6 +45,11 @@ export function playback(
 		)
 		s.ms = o.ms
 		s.playing = o.playing === true
+		// A physical adjustment cancels our claim to restore the old volume.
+		if (s.fadeLevel !== undefined && o.volume !== s.fadeLevel) {
+			delete s.fadeBase
+			delete s.fadeLevel
+		}
 		s.volume = o.volume
 		sql('INSERT OR REPLACE INTO play_positions VALUES(?,?,?)').run(
 			s.player,
@@ -55,12 +60,23 @@ export function playback(
 		return o
 	}
 	let cursor = 0
+	// A failed close stays fenced in this process. On restart every persisted
+	// row is untrusted until observed and stopped, even if closing was not saved.
+	const stopping = new Set()
+	function persistClose(s) {
+		try {
+			save(s)
+		} catch {
+			if (s.kind !== 'speaker') throw Error()
+		}
+	}
 	function stop(s) {
 		if (!s) return
 		// Invalidate delivery before attempting I/O. Retain a fence on ambiguity.
 		s.closing = true
-		save(s)
+		stopping.add(s.key)
 		output.revoke?.(s.room)
+		persistClose(s)
 		const o = output.inspect(s.room)
 		if (o.owner === s.key) {
 			const speaker = s.kind === 'speaker'
@@ -86,13 +102,20 @@ export function playback(
 						typeof o.playing === 'boolean',
 				)
 			}
-			// A paused or ended Sonos item has no successor in the device queue.
-			// Reconcile an uncertain write only after observing our playing item anew.
-			if (!speaker || o.playing) {
+			// Pause retains the URI. Stop it explicitly before releasing ownership.
+			if (!speaker || o.playing || o.mode === 'PAUSED_PLAYBACK') {
 				requireTrue(speaker || !s.stopSent)
 				s.stopSent = true
-				save(s)
-				output.stop(s.room, s.key, o.generation, s.item)
+				persistClose(s)
+				output.stop(
+					s.room,
+					s.key,
+					o.generation,
+					s.item,
+					s.fadeBase !== undefined && s.fadeLevel === o.volume
+						? { from: o.volume, to: Math.min(s.cap, s.fadeBase) }
+						: undefined,
+				)
 				const after = output.inspect(s.room)
 				requireTrue(
 					after.owner === null ||
@@ -100,7 +123,8 @@ export function playback(
 						(speaker &&
 							after.owner === s.key &&
 							after.item === s.item &&
-							after.playing === false),
+							after.playing === false &&
+							after.mode !== 'PAUSED_PLAYBACK'),
 				)
 			}
 		} else requireTrue(o.owner === null || id(o.owner))
@@ -115,6 +139,7 @@ export function playback(
 			)
 		}
 		sql('DELETE FROM play_sessions WHERE player=?').run(s.player)
+		stopping.delete(s.key)
 		return {
 			item: s.item,
 			ms: s.ms,
@@ -123,6 +148,7 @@ export function playback(
 		}
 	}
 	function access(s, action = 'play', volume) {
+		requireTrue(!stopping.has(s.key))
 		const room = rooms().find((x) => x.id === s.room)
 		requireTrue(!!room)
 		const media = catalog(s.player, s.item)
@@ -230,9 +256,11 @@ export function playback(
 		if (kind === 'speaker' && s.playing && end - t <= 3000) {
 			s.fadeBase ??= s.volume
 			s.volume = Math.min(s.volume, Math.round((s.fadeBase * (end - t)) / 3000))
+			s.fadeLevel = s.volume
 		} else if (s.fadeBase !== undefined) {
 			s.volume = Math.min(s.fadeBase, r.cap)
 			delete s.fadeBase
+			delete s.fadeLevel
 		}
 		delete s.fresh
 		s.pending = true
@@ -309,6 +337,7 @@ export function playback(
 			!!s &&
 				!s.pending &&
 				!s.closing &&
+				!stopping.has(s.key) &&
 				s.until > now() &&
 				(!s.sleepUntil || s.sleepUntil > now()) &&
 				s.revision === revision,
@@ -515,6 +544,24 @@ export function playback(
 			fresh.cap = r.cap
 			return view(fresh)
 		},
+		stopPlayer(auth, revision) {
+			const player = child(auth)
+			const s = current(player)
+			requireTrue(
+				!!s &&
+					s.revision === revision &&
+					!s.pending &&
+					!s.closing &&
+					s.until > now(),
+			)
+			// The redeemed command includes the current assignment. Stop needs no
+			// renewal or successful progress write before it can silence our own item.
+			access(s, 'stop')
+			const result = stop(s)
+			requireTrue(result.owned)
+			sql('DELETE FROM play_returns WHERE player=?').run(player)
+			return { ...view(s), ms: result.ms, playing: false }
+		},
 		command(auth, revision, action, value) {
 			const player = child(auth)
 			refresh?.(player)
@@ -601,6 +648,7 @@ export function playback(
 				!!s &&
 					s.ticket === ticket &&
 					!s.closing &&
+					!stopping.has(s.key) &&
 					s.until > now() &&
 					s.playing,
 			)
@@ -631,6 +679,7 @@ export function playback(
 				!!s &&
 					s.ticket === ticket &&
 					!s.closing &&
+					!stopping.has(s.key) &&
 					s.until > now() &&
 					s.playing,
 			)
@@ -654,6 +703,7 @@ export function playback(
 				try {
 					if (
 						s.pending ||
+						stopping.has(s.key) ||
 						s.closing ||
 						s.until <= now() ||
 						(s.sleepUntil && s.sleepUntil <= now())

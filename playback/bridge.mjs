@@ -1,5 +1,5 @@
 import { json } from './limits.mjs'
-import { playerTransport } from './transport.mjs'
+import { playerTransport, receipts } from './transport.mjs'
 const peers = {
 	home: 'https://home--dodds-family.kody.run/api/v1/playback/redeem',
 	os: 'https://doddsos--dodds-family.kody.run/api/playback/redeem',
@@ -36,6 +36,7 @@ export async function redeem(ticket, send = fetch) {
 	return grant
 }
 export function bridge(db, service, enroll) {
+	const claim = receipts(db)
 	const player = playerTransport(
 		db,
 		service,
@@ -44,6 +45,7 @@ export function bridge(db, service, enroll) {
 			expires: grant.expires,
 		}),
 		Date.now,
+		claim,
 	)
 	return (grant) => {
 		const { issuer, action, expires } = grant
@@ -53,15 +55,12 @@ export function bridge(db, service, enroll) {
 			if (action.kind === 'listening') return service.listening(parent)
 			if (action.kind !== 'manage' || typeof action.requestId !== 'string')
 				throw Error()
-			db.prepare('DELETE FROM play_receipts WHERE expires<?').run(
-				Date.now() - 60000,
+			claim(
+				action.requestId,
+				expires,
+				Date.now(),
+				action.change?.volume === undefined,
 			)
-			if (
-				!db
-					.prepare('INSERT OR IGNORE INTO play_receipts VALUES(?,?)')
-					.run(action.requestId.toLowerCase(), expires).changes
-			)
-				throw Error()
 			return service.manage(parent, action.change)
 		}
 		if (

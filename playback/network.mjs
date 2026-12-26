@@ -1,4 +1,4 @@
-import { bytes, valid } from './limits.mjs'
+import { bytes } from './limits.mjs'
 import { parentPort, workerData } from 'node:worker_threads'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
@@ -6,9 +6,15 @@ import { pipeline } from 'node:stream/promises'
 import { serveItem } from './stream.mjs'
 import { sonos, lan } from './sonos.mjs'
 const { listen, rooms } = workerData
-const outputs = new Map(rooms.map((room) => [room.id, sonos(room)]))
+import { roomController } from './controller.mjs'
 import { mediaReader } from './reader.mjs'
 const streams = new Map()
+const outputs = new Map(
+	rooms.map((room) => [
+		room.id,
+		roomController(sonos(room), streams, room.host),
+	]),
+)
 const reader = mediaReader(streams)
 const fail = () => {
 	throw Error()
@@ -59,34 +65,20 @@ parentPort.on('message', async ({ buffer, room, op, args }) => {
 			}
 			const data = await bytes(reply)
 			new Uint8Array(buffer, 4).set(data)
-			Atomics.store(flag, 0, data.length)
+			Atomics.compareExchange(flag, 0, 0, data.length)
 			Atomics.notify(flag, 0)
 			return
 		}
-		const peer = rooms.find((r) => r.id === room).host
-		const output = outputs.get(room)
-		let result = true
-		if (op === 'inspect') result = await output.inspect()
-		else if (op === 'revoke') streams.delete(peer)
-		else if (op === 'apply') {
-			const cmd = args[2]
-			if (cmd.stop) streams.delete(peer)
-			else {
-				if (!valid(cmd.stamp)) fail()
-				streams.set(peer, cmd)
-			}
-			try {
-				await output.apply(...args)
-			} catch {
-				streams.delete(peer)
-				throw Error()
-			}
-		} else fail()
+		const result = await outputs.get(room)(
+			op,
+			args,
+			() => Atomics.load(flag, 0) !== -2,
+		)
 		const data = Buffer.from(JSON.stringify(result))
 		new Uint8Array(buffer, 4).set(data)
-		Atomics.store(flag, 0, data.length)
+		Atomics.compareExchange(flag, 0, 0, data.length)
 	} catch {
-		Atomics.store(flag, 0, -1)
+		Atomics.compareExchange(flag, 0, 0, -1)
 	}
 	Atomics.notify(flag, 0)
 })

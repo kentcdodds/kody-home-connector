@@ -2,11 +2,22 @@
 // authenticated assignment and policy. No device-supplied time or placement.
 export function housePermit(evaluateHouse, snapshot) {
 	return ({ player, room, kind, action, volume, now }) => {
-		const { policy, who } = snapshot(player)
+		const { policy, who, office } = snapshot(player)
+		const placements = policy?.targets.filter(
+			(t) => t.type === kind && t.id === room,
+		)
+		if (!who || placements?.length !== 1 || !placements[0].room?.trim())
+			return { allowed: false }
+		const inOffice = placements[0].room.trim().toLowerCase() === 'office'
+		// Only a fresh recording observation from the authenticated authority
+		// can clear Office. A parent rule alone is insufficient.
 		if (
-			!policy ||
-			!who ||
-			!policy.targets.some((t) => t.type === kind && t.id === room && t.room)
+			inOffice &&
+			(office?.subscribed !== true ||
+				office.recording !== false ||
+				!Number.isSafeInteger(office.until) ||
+				office.until <= now ||
+				office.until > now + 10000)
 		)
 			return { allowed: false }
 		const check = (verb, t, level) =>
@@ -43,7 +54,7 @@ export function housePermit(evaluateHouse, snapshot) {
 			return { allowed: false }
 		// Check each real minute and intervening absolute expiries for the next
 		// five minutes. A farther boundary is resolved by subsequent renewals.
-		let until = now + 360000
+		let until = inOffice ? office.until : now + 360000
 		const boundaries = new Set()
 		for (let at = now - (now % 60000) + 60000; at <= until; at += 60000)
 			boundaries.add(at)

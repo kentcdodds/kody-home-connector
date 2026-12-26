@@ -48,16 +48,24 @@ function lab(t) {
 		playing: false,
 		generation: 1,
 	}
+	const faults = { offline: false, timeout: false }
 	const writes = []
 	const call = (room, op, generation, uri, cmd) => {
 		if (op === 'refresh')
 			return { player, assignment, items, expires: Date.now() + 8000 }
+		if (faults.offline && op !== 'revoke') throw Error()
 		if (op === 'inspect') return { ...live }
 		if (op === 'revoke') return
 		assert.equal(generation, live.generation)
 		assert.equal(uri || '', live.uri)
+		if (faults.timeout) {
+			faults.timeout = false
+			throw Error()
+		}
 		writes.push(cmd)
 		if (cmd.stop) {
+			if (cmd.restore && cmd.restore.from === live.volume)
+				live.volume = cmd.restore.to
 			live.mode = 'STOPPED'
 			live.playing = false
 			return
@@ -99,7 +107,18 @@ function lab(t) {
 		})
 	const parent = (action) =>
 		host.run({ issuer: 'home', expires: Date.now() + 8000, action })
-	return { db, start, playerRun, parent, writes, live, host, assignment, open }
+	return {
+		db,
+		start,
+		playerRun,
+		parent,
+		writes,
+		live,
+		host,
+		assignment,
+		open,
+		faults,
+	}
 }
 test('hosted book handoff, volume cap, pause, next podcast, parent stop', (t) => {
 	const { start, playerRun, parent, writes, live } = lab(t)
@@ -133,14 +152,20 @@ test('policy loss or restart stops only the same child URI', (t) => {
 		assert.equal(live.playing, reason === 'adult')
 	}
 })
-test('SOAP refuses a late takeover, group, identity change and unknown Office recording status', async () => {
+test('SOAP refuses a late takeover, group and identity change', async (t) => {
 	const room = {
 		id: 'den',
 		host: '192.168.1.2',
 		udn: 'uuid:TEST',
 		household: 'test',
 	}
-	let uri = 'child',
+	let mode = 'PLAYING',
+		volume = 8,
+		afterStop = () => {},
+		device = '<root><device><UDN>uuid:TEST</UDN></device></root>',
+		checks = 0,
+		stopAt = Infinity,
+		uri = 'child',
 		extra = '',
 		identity = 'test',
 		writes = 0
@@ -148,7 +173,7 @@ test('SOAP refuses a late takeover, group, identity change and unknown Office re
 		assert.equal(init.redirect, 'error')
 		const action = init.headers?.SOAPACTION.split('#')[1].slice(0, -1)
 		const replies = {
-			undefined: '<UDN>uuid:TEST</UDN>',
+			undefined: device,
 			GetHouseholdID:
 				'<CurrentHouseholdID>' + identity + '</CurrentHouseholdID>',
 			GetZoneGroupState:
@@ -163,12 +188,19 @@ test('SOAP refuses a late takeover, group, identity change and unknown Office re
 				'</ZoneGroupState>',
 			GetMediaInfo: '<CurrentURI>' + uri + '</CurrentURI>',
 			GetTransportInfo:
-				'<CurrentTransportState>PLAYING</CurrentTransportState>',
-			GetVolume: '<CurrentVolume>8</CurrentVolume>',
+				'<CurrentTransportState>' +
+				(action === 'GetTransportInfo' && ++checks >= stopAt
+					? 'STOPPED'
+					: mode) +
+				'</CurrentTransportState>',
+			GetVolume: '<CurrentVolume>' + volume + '</CurrentVolume>',
 			GetPositionInfo: '<RelTime>0:00:12</RelTime>',
 		}
-		if (action === 'Stop') {
+		if (['Stop', 'Play', 'Seek', 'SetVolume'].includes(action)) {
 			writes++
+			if (action === 'Stop') afterStop()
+			if (action === 'SetVolume')
+				volume = Number(init.body.match(/<DesiredVolume>([0-9]+)</)[1])
 			return new Response('ok')
 		}
 		return new Response(replies[action])
@@ -186,12 +218,96 @@ test('SOAP refuses a late takeover, group, identity change and unknown Office re
 	identity = 'changed'
 	await assert.rejects(stop())
 	identity = 'test'
-	room.id = 'office'
-	await assert.rejects(stop())
 	assert.equal(writes, 0)
-	room.id = 'den'
 	await stop()
 	assert.equal(writes, 1)
+	await t.test(
+		'external Stop after initial inspection cancels all writes',
+		async () => {
+			checks = 0
+			stopAt = 2
+			await assert.rejects(
+				driver.apply(generation, 'child', {
+					uri: 'child',
+					ms: 12000,
+					playing: true,
+					volume: 7,
+					until: Date.now() + 3000,
+				}),
+			)
+			assert.equal(writes, 1)
+		},
+	)
+	stopAt = Infinity
+	await t.test('cancelled generation cannot write', async () => {
+		await assert.rejects(
+			driver.apply(
+				generation,
+				'child',
+				{
+					uri: 'child',
+					ms: 12000,
+					playing: true,
+					volume: 7,
+					until: Date.now() + 3000,
+				},
+				() => false,
+			),
+		)
+		assert.equal(writes, 1)
+	})
+	await t.test(
+		'a physical Stop midway through seeking cannot issue Play',
+		async () => {
+			checks = 0
+			stopAt = 3
+			await assert.rejects(
+				driver.apply(generation, 'child', {
+					uri: 'child',
+					ms: 43000,
+					playing: true,
+					volume: 8,
+					until: Date.now() + 3000,
+				}),
+			)
+			assert.equal(writes, 1)
+			stopAt = Infinity
+		},
+	)
+	for (const change of ['none', 'adult', 'level'])
+		await t.test(
+			'paused stop restores only unchanged volume: ' + change,
+			async () => {
+				mode = 'PAUSED_PLAYBACK'
+				uri = 'child'
+				volume = 0
+				const before = writes
+				const initial = await driver.inspect()
+				afterStop = () => {
+					mode = 'STOPPED'
+					if (change === 'adult') uri = 'adult'
+					if (change === 'level') volume = 5
+				}
+				const result = driver.apply(initial.generation, 'child', {
+					stop: true,
+					restore: { from: 0, to: 8 },
+					until: Date.now() + 2000,
+				})
+				if (change === 'none') await result
+				else await assert.rejects(result)
+				assert.equal(writes - before, change === 'none' ? 2 : 1)
+				assert.equal(volume, change === 'none' ? 8 : change === 'adult' ? 0 : 5)
+			},
+		)
+	await t.test('only the root device UDN proves identity', async () => {
+		device =
+			'<root><device><UDN>uuid:TEST</UDN><deviceList><device><UDN>uuid:MEDIA</UDN></device></deviceList></device></root>'
+		await driver.inspect()
+		device = device
+			.replace('uuid:TEST', 'uuid:OTHER')
+			.replace('uuid:MEDIA', 'uuid:TEST')
+		await assert.rejects(driver.inspect())
+	})
 })
 
 import { mediaReader } from './reader.mjs'
@@ -350,4 +466,176 @@ test('no renewal or automatic repeat after a rollback even when the clock is res
 	host.tick()
 	assert.equal(live.playing, false)
 	assert.equal(db.prepare('SELECT count(*) AS n FROM play_sessions').get().n, 0)
+})
+
+function parentStop(parent) {
+	return parent({
+		kind: 'manage',
+		requestId: crypto.randomUUID(),
+		change: { targets: parent({ kind: 'listening' }).items },
+	})
+}
+test('SQLite cannot veto an emergency stop even with all writes disabled', (t) => {
+	const { db, start, live, host, assignment } = lab(t)
+	start()
+	db.exec('PRAGMA query_only=ON')
+	assignment.policy.rules = []
+	host.tick()
+	assert.equal(live.playing, false)
+	db.exec('PRAGMA query_only=OFF')
+	host.tick()
+	assert.equal(db.prepare('SELECT count(*) AS n FROM play_sessions').get().n, 0)
+})
+test('authenticated parent Stop with unavailable receipt storage', (t) => {
+	const { db, start, live, parent } = lab(t)
+	start()
+	db.exec('PRAGMA query_only=ON')
+	try {
+		parentStop(parent)
+	} catch {}
+	assert.equal(live.playing, false)
+})
+test('paused Stop clears transport for the next handoff', (t) => {
+	const { start, live, parent, playerRun } = lab(t)
+	playerRun({ action: 'pause', revision: start().active.revision })
+	parentStop(parent)
+	assert.equal(live.mode, 'STOPPED')
+	assert.ok(start().active.playing)
+})
+test('the trusted placement controls Office clearance, even with another target id', (t) => {
+	const { start, assignment, host, live } = lab(t)
+	assignment.policy.targets[0].room = 'Office'
+	assignment.policy.rules[0].room = 'Office'
+	assert.throws(start)
+	assignment.office = {
+		subscribed: true,
+		recording: false,
+		until: Date.now() + 3500,
+	}
+	assert.ok(start().active.playing)
+	assignment.office.recording = true
+	host.tick()
+	assert.equal(live.playing, false)
+})
+for (const changed of [true, false])
+	test('fade restoration respects changed volume ' + changed, (t) => {
+		const { start, host, live, assignment } = lab(t)
+		const now = Date.now()
+		t.mock.method(Date, 'now', () => now)
+		assignment.policy.rules[0].expiresAt = now + 100
+		start()
+		assert.equal(live.volume, 0)
+		if (changed) live.volume = 4
+		assignment.policy.rules = []
+		host.tick()
+		assert.equal(live.volume, changed ? 4 : 12)
+	})
+
+import { roomController } from './controller.mjs'
+import { deadline } from './limits.mjs'
+test('delayed admission is fenced before mutation and cannot remove a successor', async () => {
+	for (const reason of ['timeout', 'revocation']) {
+		const entered = Promise.withResolvers()
+		const resume = Promise.withResolvers()
+		const writes = []
+		const streams = new Map()
+		const run = roomController(
+			{
+				async apply(_g, _previous, cmd, current) {
+					if (cmd.id === 1) {
+						entered.resolve()
+						await resume.promise
+					}
+					if (current()) writes.push(cmd.id)
+				},
+			},
+			streams,
+			'den',
+		)
+		let alive = true
+		const apply = (id) =>
+			run(
+				'apply',
+				[1, null, { id, stamp: deadline(Date.now() + 2000) }],
+				() => id !== 1 || alive,
+			)
+		const delayed = apply(1)
+		await entered.promise
+		if (reason === 'timeout') alive = false
+		else await run('revoke', [], () => true)
+		const next = apply(2)
+		assert.equal(streams.get('den')?.current() ?? false, false)
+		resume.resolve()
+		await assert.rejects(delayed)
+		await next
+		assert.deepEqual(writes, [2])
+		assert.equal(streams.get('den').id, 2)
+	}
+})
+test('tablet stop with a read-only database cannot be vetoed by receipt or progress writes', (t) => {
+	const { start, live, playerRun, db } = lab(t)
+	const { active } = start()
+	db.exec('PRAGMA query_only=ON')
+	try {
+		playerRun({ action: 'stop', revision: active.revision })
+	} catch {}
+	assert.equal(live.playing, false)
+})
+test('seeded interleavings never restart stopped audio or change a takeover', (t) => {
+	let seed = 73193,
+		now = Date.now()
+	const pick = (n) =>
+		((seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) >>> 8) % n
+	t.mock.method(Date, 'now', () => now)
+	const seen = new Set()
+	for (let iteration = 0; iteration < 128; iteration++) {
+		const x = lab(t)
+		let host = x.host
+		const end = now + 800
+		x.assignment.policy.rules[0].expiresAt = end
+		x.start()
+		let terminal = false,
+			adult = false
+		for (let step = 0; step < 12; step++) {
+			now += 100
+			const event = pick(10)
+			seen.add(event)
+			const before = x.writes.length
+			if (event === 0) x.faults.offline = true
+			if (event === 1) x.faults.offline = false
+			if (event === 2) x.db.exec('PRAGMA query_only=ON')
+			if (event === 3) x.db.exec('PRAGMA query_only=OFF')
+			if (event === 4) x.faults.timeout = true
+			if (event === 5 && !adult) {
+				x.live.mode = 'STOPPED'
+				x.live.playing = false
+				terminal = true
+			}
+			if (event === 6 && step > 1) {
+				x.live.uri = 'adult'
+				x.live.mode = 'PLAYING'
+				x.live.playing = true
+				adult = true
+			}
+			if (event === 7) {
+				x.db.exec('PRAGMA query_only=OFF')
+				host = x.open()
+			}
+			if (event === 8) x.assignment.policy.rules = []
+			if (now >= end) {
+				// The physical cutoff is observable only while the receiver is reachable.
+				x.faults.offline = false
+				x.faults.timeout = false
+			}
+			host.tick()
+			if (adult) {
+				assert.equal(x.writes.length, before)
+				assert.equal(x.live.playing, true)
+			} else {
+				if (terminal || now >= end) assert.equal(x.live.playing, false)
+				if (!x.live.playing) terminal = true
+			}
+		}
+	}
+	assert.equal(seen.size, 10)
 })

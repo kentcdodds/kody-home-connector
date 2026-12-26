@@ -31,6 +31,27 @@ function element(xml, key) {
 		.replaceAll('&quot;', '"')
 		.replaceAll('&amp;', '&')
 }
+function rootDevice(xml) {
+	const stack = []
+	let udn = '',
+		count = 0,
+		devices = 0
+	const parser = new SaxesParser({ xmlns: true })
+	parser.on('doctype', fail)
+	parser.on('opentag', ({ local }) => {
+		if (stack.join('/') === 'root/device/UDN') fail()
+		stack.push(local)
+		if (stack.join('/') === 'root/device') devices++
+		if (stack.join('/') === 'root/device/UDN') count++
+	})
+	parser.on('text', (text) => {
+		if (stack.join('/') === 'root/device/UDN') udn += text
+	})
+	parser.on('closetag', () => stack.pop())
+	parser.write(xml).close()
+	if (devices !== 1 || count !== 1 || !udn.trim()) fail()
+	return udn.trim()
+}
 function solo(xml, uid) {
 	let found = 0,
 		count = 0,
@@ -103,8 +124,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 		)
 	}
 	async function inspect() {
-		// No trustworthy local recording sensor has been bound yet.
-		if (room.id === 'office' || !room.household || !room.udn) fail()
+		if (!room.household || !room.udn) fail()
 		const [device, house, groups, media, state, level, pos] = await Promise.all(
 			[
 				request('/xml/device_description.xml'),
@@ -117,7 +137,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 			],
 		)
 		if (
-			element(device, 'UDN') !== room.udn ||
+			rootDevice(device) !== room.udn ||
 			element(house, 'CurrentHouseholdID') !== room.household
 		)
 			fail()
@@ -154,41 +174,71 @@ export function sonos(room, send = fetch, now = Date.now) {
 				.digest('hex'),
 		}
 	}
-	async function apply(expected, previous, cmd) {
+	async function apply(expected, previous, cmd, current = () => true) {
 		const stamp = cmd.stamp ?? deadline(cmd.until, now())
 		let uri = previous,
-			first = true
+			first = true,
+			expectedMode,
+			expectedVolume
+		function authorize() {
+			if (!current() || !valid(stamp, now())) fail()
+		}
 		async function check() {
+			authorize()
 			const live = await inspect()
+			authorize()
 			if (
 				(first && live.generation !== expected) ||
 				(uri ? live.uri !== uri : !live.idle) ||
 				(cmd.replacing && uri === previous && live.mode !== 'STOPPED') ||
-				!valid(stamp, now())
+				(first &&
+					uri &&
+					!cmd.stop &&
+					!cmd.replacing &&
+					live.mode === 'STOPPED') ||
+				(expectedMode && live.mode !== expectedMode) ||
+				(expectedVolume !== undefined && live.volume !== expectedVolume)
 			)
 				fail()
 			first = false
+			expectedMode = live.mode
+			expectedVolume = live.volume
 			return live
 		}
 		async function write(action, fields) {
 			const live = await check()
-			if (action === 'Stop' && !live.playing) return
 			if (action === 'Play' && live.volume > cmd.volume) fail()
+			authorize()
 			await soap(av, action, instance + fields)
+			if (action === 'Pause') expectedMode = 'PAUSED_PLAYBACK'
+			if (action === 'SetAVTransportURI') expectedMode = 'STOPPED'
 		}
-		if (cmd.stop) {
-			if (!uri) fail()
-			await write('Stop', '')
-			return
-		}
-		const before = await check()
-		if (before.volume !== cmd.volume) {
-			await check()
+		async function setVolume(level) {
+			authorize()
 			await soap(
 				render,
 				'SetVolume',
-				master + '<DesiredVolume>' + cmd.volume + '</DesiredVolume>',
+				master + '<DesiredVolume>' + level + '</DesiredVolume>',
 			)
+			expectedVolume = level
+		}
+		const before = await check()
+		if (cmd.stop) {
+			if (!uri) fail()
+			if (before.playing || before.mode === 'PAUSED_PLAYBACK') {
+				authorize()
+				await soap(av, 'Stop', instance)
+				if (cmd.restore && before.volume === cmd.restore.from) {
+					expectedMode = 'STOPPED'
+					await check()
+					await setVolume(cmd.restore.to)
+				}
+			}
+			return
+		}
+		if (before.volume !== cmd.volume) {
+			await check()
+			await setVolume(cmd.volume)
 		}
 		if (cmd.uri !== uri) {
 			await write(

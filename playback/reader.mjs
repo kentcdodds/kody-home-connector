@@ -6,7 +6,7 @@ export function mediaReader(streams, send = fetch) {
 	function scope(peer, ticket) {
 		const s = streams.get(peer)
 		if (s && !s.stamp) s.stamp = deadline(s.until)
-		if (s && !valid(s.stamp)) {
+		if (s && (!valid(s.stamp) || s.current?.() === false)) {
 			streams.delete(peer)
 			fail()
 		}

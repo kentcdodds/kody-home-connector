@@ -37,8 +37,11 @@ listen.host (NAS LAN IPv4), listen.port (dedicated LAN port), and rooms. Each
 speaker needs kind speaker, a reviewed Home target id, name, pinned LAN host,
 udn and household. These are technical pins only. Home alone decides access. No
 discovery or auto-enrollment. Never tunnel the stream listener. Limit ingress to
-the pinned receivers. Use an empty, ungrouped, idle speaker. Office stays
-unavailable while the recording sensor is unbound.
+the pinned receivers. Use an empty, ungrouped, idle speaker. Only the assigned
+room from the authenticated Home snapshot determines Office protection. Office
+needs a named permission and fresh subscribed, non-recording clearance from
+Home. Without both, it is unavailable. A stale reading, missing permission for
+the Home read or an unknown state fails closed.
 
 A speaker gets one random path served to its pinned socket address only during
 an active lease. The reader requests exact ranges from the approved MediaRSS
@@ -66,6 +69,20 @@ successor. The receiver retains the revoked child URI privately so that a later
 handoff can replace that exact URI only while still stopped on the pinned, solo
 speaker. A different URI, active playback, an unknown recording state or a
 changed group blocks it.
+
+Each receiver serializes operations. Revocation changes its generation and
+removes the stream immediately. A timed-out request also invalidates the shared
+operation flag. Check both immediately before each write. Already dispatched
+SOAP writes cannot be recalled. Stop requires a fresh match to the pinned, solo
+receiver and exact owned URI, including when paused. Restore a faded volume only
+after confirming the same URI is stopped at the last faded level. A physical
+change cancels restoration. Player and group status omit private references.
+
+Emergency Stop fences the session in memory before attempting storage. A failed
+progress, receipt or session write cannot veto the physical Stop. A one-use,
+revision-bound Stop can retain its receipt in memory during a write outage.
+Other writes still require durable receipts. After a restart no grant survives
+and all stored sessions must be reconciled.
 
 Each grant and stream carries a monotonic deadline. A one-second or larger
 difference between wall and elapsed time invalidates it. Fresh authorization is

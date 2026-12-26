@@ -20,8 +20,10 @@ const policy = {
 	groups: {},
 	targets: [{ type: 'speaker', id: 'den', room: 'den' }],
 }
+let office
 const permit = housePermit(evaluateHouse, () => ({
 	policy,
+	office,
 	who: { device: 'tablet' },
 }))
 for (const instant of [
@@ -55,8 +57,13 @@ for (const instant of [
 		policy.targets[0].room = room
 		assert.equal(ask(until - 1000).allowed, false)
 		policy.rules.push({ ...rule, id: 'named', room })
+		if (room === 'office') {
+			assert.equal(ask(until - 1000).allowed, false)
+			office = { subscribed: true, recording: false, until }
+		}
 		assert.equal(ask(until - 1000).allowed, true)
 		policy.rules.pop()
+		office = undefined
 	}
 	policy.targets[0].room = 'den'
 }

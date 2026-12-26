@@ -39,11 +39,15 @@ export function network(config) {
 			passEnd - elapsed(),
 			op === 'apply' ? 4400 : op === 'refresh' ? 2100 : 1100,
 		)
-		if (wait <= 0) throw Error()
+		if (wait <= 0 && op !== 'revoke') throw Error()
 		const buffer = new SharedArrayBuffer(op === 'refresh' ? 1048580 : 4096),
 			flag = new Int32Array(buffer, 0, 1)
 		thread.postMessage({ buffer, room, op, args })
-		if (Atomics.wait(flag, 0, 0, wait) === 'timed-out') throw Error()
+		if (Atomics.wait(flag, 0, 0, Math.max(0, wait)) === 'timed-out') {
+			// A worker late to resume can still see the cancellation synchronously.
+			Atomics.store(flag, 0, -2)
+			throw Error()
+		}
 		const n = Atomics.load(flag, 0)
 		if (n <= 0) throw Error()
 		return JSON.parse(Buffer.from(buffer, 4, n).toString())
@@ -96,8 +100,13 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 		const playedMs =
 			owned.playedMs +
 			(owned.started && owned.playing ? Math.max(0, now() - owned.at) : 0)
-		if (owned === state)
-			save(room, { ...owned, ms, at: now(), playedMs, playing: live.playing })
+		if (owned === state) {
+			// Readback must remain available during storage failure. Persisting an
+			// actual change of intent is still mandatory before starting or renewing.
+			try {
+				save(room, { ...owned, ms, at: now(), playedMs, playing: live.playing })
+			} catch {}
+		}
 		return {
 			...live,
 			owner: owned.owner,
@@ -141,7 +150,7 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			})
 			save(room, { ...state, started: true })
 		},
-		stop(room, key, generation, item) {
+		stop(room, key, generation, item, restore) {
 			const prior = saved(room)
 			const match = [prior, prior?.previous].find(
 				(s) => s && s.owner === key && s.item === item,
@@ -149,6 +158,7 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			if (!match) throw Error()
 			call(room, 'apply', generation, match.uri, {
 				stop: true,
+				restore,
 				until: now() + 1500,
 			})
 		},
