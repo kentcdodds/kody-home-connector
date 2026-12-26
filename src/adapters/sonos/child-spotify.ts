@@ -6,6 +6,7 @@ import {
 	decodeXmlEntities,
 	stripSonosUuidPrefix,
 	childTransportOnce,
+	readSpeakerHousehold,
 } from './soap-client.ts'
 import type { SonosPersistedPlayer } from './types.ts'
 
@@ -82,10 +83,8 @@ async function inventory(speaker: SonosPersistedPlayer, userId: string) {
 		if (!device.ok) throw Error()
 		const description = await device.text()
 		const live = description.match(/<UDN>([^<]+)<\/UDN>/)?.[1]
-		const household =
-			device.headers.get('x-rincon-household') ??
-			description.match(/<(householdId|HouseholdControlID)>([^<]+)<\/\1>/)?.[2]
-		if (live !== udn || household !== householdId) throw Error()
+		if (live !== udn || (await readSpeakerHousehold(host)) !== householdId)
+			throw Error()
 		const res = await fetch(`http://${host}:1400/status/accounts`, {
 			redirect: 'error',
 			signal: AbortSignal.timeout(4000),

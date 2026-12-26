@@ -43,7 +43,12 @@ function fixture(
 	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
 		expect(init.redirect).toBe('error')
 		if (url.endsWith('/xml/device_description.xml'))
-			return new Response(description)
+			return new Response(description.split('<householdId>')[0])
+		if (url.endsWith('/DeviceProperties/Control')) {
+			expect(String(init.body)).toContain('GetHouseholdID')
+			const home = description.match(/<householdId>([^<]+)/)?.[1]
+			return new Response(`<CurrentHouseholdID>${home}</CurrentHouseholdID>`)
+		}
 		if (url.endsWith('/status/accounts'))
 			return new Response('<Accounts>' + xml + '</Accounts>')
 		writes.push(String(init.body))

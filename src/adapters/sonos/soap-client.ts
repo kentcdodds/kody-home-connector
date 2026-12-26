@@ -1144,3 +1144,18 @@ export async function childTransportOnce(
 	)
 		throw Error('Unexpected queue state.')
 }
+
+export async function readSpeakerHousehold(host: string) {
+	const serviceType = 'urn:schemas-upnp-org:service:DeviceProperties:1'
+	const path = '/DeviceProperties/Control'
+	const xml = await soapRequestOnce({
+		host,
+		path,
+		serviceType,
+		action: 'GetHouseholdID',
+		url: `http://${host}:1400${path}`,
+		body: `<u:GetHouseholdID xmlns:u="${serviceType}"></u:GetHouseholdID>`,
+		noRedirect: true,
+	})
+	return extractTag(xml, 'CurrentHouseholdID')
+}
