@@ -88,6 +88,7 @@ type HomeConnectorToolHandler = (
 ) => Promise<CallToolResult>
 
 type HomeConnectorToolCallContext = {
+	clientId?: string
 	requestId?: string
 	sessionId?: string
 	transport?: string
@@ -3613,7 +3614,17 @@ export function createHomeConnectorMcpServer(input: {
 			sdkInputSchema: savedSchema.sdkInputSchema,
 			annotations: { readOnlyHint: false, idempotentHint: false },
 		},
-		async (args) => {
+		async (args, context) => {
+			// Only the authenticated Kody service can broker parent access. A general
+			// connector grant, a request header or a local SDK call is insufficient.
+			if (
+				context?.source !== 'mcp-http' ||
+				context.clientId !== 'https://kody.codes/oauth/client-metadata.json'
+			)
+				return {
+					isError: true,
+					content: [{ type: 'text', text: 'Parent service required.' }],
+				}
 			const result = await sonos.announcements.call(
 				String(args['payload']),
 				sonos.clip,

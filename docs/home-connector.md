@@ -1295,11 +1295,14 @@ Rotate before the Kody token expires.
 ### Saved Sonos announcements
 
 The authenticated `sonos_announcements` tool takes one sensitive JSON payload.
-Only authorize the parent Home service to use it. The connector trusts that
-service to enforce adult access, room pins, the Office guard, and the one-use
-request. Use HTTPS to the MCP endpoint. Keep the private SQLite volume and its
-existing data key together across upgrades. Encrypted recordings cannot be
-recovered without that key.
+Only the authenticated Kody client
+(`https://kody.codes/oauth/client-metadata.json`) can call it over MCP HTTP.
+Verify that client ID before rollout. Restrict the tool grant to the parent Home
+service. Other clients and stdio are denied. The connector trusts that service
+to enforce adult access, room pins, the Office guard, and the one-use request.
+Use HTTPS to the MCP endpoint. Keep the private SQLite volume and its existing
+data key together across upgrades. Encrypted recordings cannot be recovered
+without that key.
 
 `list` returns a revision and up to 15 entries. Stage canonical mono 16 kHz
 signed PCM16 WAV (100 ms through 30 seconds) as ordered base64 `part` values of

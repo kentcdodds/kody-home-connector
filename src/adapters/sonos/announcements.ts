@@ -211,8 +211,6 @@ export function createAnnouncements(
 					case 'play': {
 						const attempt = op.playId + '/' + op.playerId
 						if (attempts.has(attempt)) return { state: 'unknown' }
-						attempts.set(attempt, { until: now() + 120000 })
-						expire(120000)
 						if (!!op.id === !!op.upload) throw Error()
 						const bytes = recording(
 							op.id
@@ -223,8 +221,12 @@ export function createAnnouncements(
 						const path =
 							'/private-voice/' + randomBytes(32).toString('hex') + '.wav'
 						const uri = clipUri.parse(
-							'http://' + defaultHomeLanListenHost + ':' + config.port + path,
+							new URL(
+								'http://' + defaultHomeLanListenHost + ':' + config.port + path,
+							).href,
 						)
+						attempts.set(attempt, { until: now() + 120000 })
+						expire(120000)
 						streams.set(path, { host: op.host, until: now() + 60000, bytes })
 						expire(60000)
 						return { state: 'stream', uri }

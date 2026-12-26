@@ -522,6 +522,27 @@ test('mcp server exposes Samsung tools and executes samsung_list_devices', async
 	})
 
 	try {
+		const saved = { payload: JSON.stringify({ action: 'list' }) }
+		expect((await mcp.callTool('sonos_announcements', saved)).isError).toBe(
+			true,
+		)
+		const registry = mcp.createToolRegistry()
+		expect(
+			(
+				await registry.call('sonos_announcements', saved, {
+					source: 'mcp-http',
+					clientId: 'https://other.invalid',
+				})
+			).isError,
+		).toBe(true)
+		expect(
+			(
+				await registry.call('sonos_announcements', saved, {
+					source: 'mcp-http',
+					clientId: 'https://kody.codes/oauth/client-metadata.json',
+				})
+			).structuredContent,
+		).toMatchObject({ state: 'ok', items: [] })
 		const tools = mcp.listTools()
 		const metadataTool = tools.find(
 			(tool) => tool.name === 'home_connector_get_metadata',

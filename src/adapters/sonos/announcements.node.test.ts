@@ -37,6 +37,7 @@ it('rejects malformed, short, oversized and non-PCM audio', () => {
 it('serializes competing saves, persists encrypted clips, and scopes in-flight streams to the player even during deletion', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'library-'))
 	const config = createTestHomeConnectorConfig({
+		port: 80,
 		dbPath: join(dir, 'library.sqlite'),
 	})
 	let db = await createHomeConnectorStorage(config)
@@ -88,11 +89,12 @@ it('serializes competing saves, persists encrypted clips, and scopes in-flight s
 		const { items } = await call({ action: 'list' })
 		expect(items).toHaveLength(15)
 		const id = items[0].id
+		const playId = randomUUID()
 		expect(
 			(
 				await call({
 					action: 'play',
-					playId: randomUUID(),
+					playId,
 					id,
 					revision: 15,
 					volume: 30,
@@ -101,6 +103,19 @@ it('serializes competing saves, persists encrypted clips, and scopes in-flight s
 				})
 			).state,
 		).toBe('accepted')
+		expect(
+			(
+				await call({
+					action: 'play',
+					playId,
+					id,
+					revision: 15,
+					volume: 30,
+					playerId: 'test',
+					host,
+				})
+			).state,
+		).toBe('unknown')
 		const removed = await call({ action: 'delete', revision: 15, id })
 		expect(removed.items).toHaveLength(14)
 		function get(remoteAddress: string, range?: string) {
