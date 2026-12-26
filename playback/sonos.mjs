@@ -259,7 +259,12 @@ export function sonos(room, send = fetch, now = Date.now) {
 			)
 			uri = cmd.uri
 		}
-		if (before.volume !== cmd.volume) {
+		// Transport and ordinary renewal have no volume write authority.
+		const adjust =
+			cmd.intent === 'volume' ||
+			((cmd.intent === 'start' || cmd.fading === true) &&
+				cmd.volume < before.volume)
+		if (adjust && before.volume !== cmd.volume) {
 			await check()
 			await setVolume(cmd.volume)
 		}

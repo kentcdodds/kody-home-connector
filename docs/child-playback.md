@@ -78,17 +78,22 @@ receiver and exact owned URI, including when paused. Load the new URI before
 adjusting volume. Save the original level before the first change, lower it to
 the cap before Play and restore it only on a verified stopped receiver at the
 last level we wrote. This applies to failed setup, interrupted transitions,
-expiry and ordinary endings. A physical adjustment supersedes our restoration.
-Keep the previous URI until the new one is observed. The separate Sonos status
-change keeps private media references out of player and group reports.
+expiry and ordinary endings. A physical adjustment cancels both fade and
+restoration, including when the adult raises the level above the child cap. Only
+an explicit volume command, the initial cap, the final fade and verified
+restoration can write a level. Ordinary renewal and transport never reapply an
+earlier level. Keep the previous URI until the new one is observed. The separate
+Sonos status change keeps private media references out of player and group
+reports.
 
 Emergency Stop fences the session in memory before attempting storage. A failed
 progress, receipt or session write cannot veto the physical Stop. A one-use,
 session-bound Stop can retain its receipt in memory during a write outage. Only
-Stop accepts older revisions of the same session. The UUID contains a random
-session prefix and a 32-bit edit counter. Other commands require the exact
-revision. After a restart no grant survives and all stored sessions must be
-reconciled.
+Pause and Stop accept older revisions of the same session. The UUID contains a
+random session prefix and a 32-bit edit counter. Play, handback, changes to
+position, volume, timer and queue all require the exact revision. Reads observe
+current state and a new handoff needs an idle receiver and a new session. After
+a restart no grant survives and all stored sessions must be reconciled.
 
 Each grant and stream carries a monotonic deadline. A one-second or larger
 difference between wall and elapsed time invalidates it. Fresh authorization is
@@ -140,8 +145,9 @@ Require readback of the requested start position. A physical Stop that leaves
 the same stopped state, URI and position is indistinguishable from setup. A lost
 Pause or an acknowledgement without paused or stopped readback fences delivery
 and terminates our own session. After 15 seconds without position progress while
-playing, end the session and report a stall to the tablet. Stationary
-observations never grant additional prefetch credit.
+playing, end the session and report a stall to the tablet. Compare consecutive
+positions after repositioning because the first readback may still reflect the
+old position. Stationary observations never grant additional prefetch credit.
 
 Before enabling, independently review this revision. In a separately approved
 test measure startup, seek and pause/resume on the actual speaker, verify that

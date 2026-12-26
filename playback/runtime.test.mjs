@@ -327,6 +327,28 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 			},
 		)
 	await t.test(
+		'SOAP never sends SetVolume for a stale transport level',
+		async () => {
+			mode = 'PAUSED_PLAYBACK'
+			uri = 'child'
+			volume = 8
+			const before = writes
+			for (const intent of ['seek', 'chapter', 'pause', 'renew']) {
+				await driver.apply((await driver.inspect()).generation, uri, {
+					intent,
+					uri,
+					ms: 12000,
+					volume: 5,
+					playing: false,
+					renew: intent === 'renew',
+					until: Date.now() + 3000,
+				})
+			}
+			assert.equal(volume, 8)
+			assert.equal(writes, before)
+		},
+	)
+	await t.test(
 		'only explicit play intent can resume a paused receiver',
 		async () => {
 			mode = 'PAUSED_PLAYBACK'
@@ -1014,3 +1036,122 @@ test('receiver states × player and parent commands × delivery failures', () =>
 				}
 			}
 })
+
+test('only Pause and Stop accept previous revisions of this session', (t) => {
+	const x = lab(t)
+	const { revision } = x.start().active
+	x.playerRun({ action: 'volume', revision, value: 6 })
+	for (const action of [
+		'play',
+		'next',
+		'previous',
+		'seek',
+		'chapter',
+		'tablet',
+		'volume',
+		'sleep',
+		'shuffle',
+		'repeat',
+		'edit',
+		'undo',
+		'select',
+	])
+		assert.throws(() => x.playerRun({ action, revision, value: 0 }))
+	x.playerRun({ action: 'pause', revision })
+	x.host.tick()
+	assert.equal(x.live.mode, 'PAUSED_PLAYBACK')
+	x.playerRun({ action: 'stop', revision })
+	x.start()
+	assert.throws(() => x.playerRun({ action: 'pause', revision }))
+	assert.equal(x.live.playing, true)
+})
+for (const level of [3, 18])
+	for (const phase of [1, 2])
+		test(
+			'manual volume ' +
+				level +
+				' at read ' +
+				phase +
+				' survives controls and cleanup',
+			(t) => {
+				const x = lab(t)
+				x.live.volume = 8
+				let { revision } = x.start().active
+				revision = x.playerRun({ action: 'volume', revision, value: 6 }).active
+					.revision
+				let reads = 0
+				x.faults.onInspect = () => {
+					if (++reads === phase) x.live.volume = level
+				}
+				x.host.tick()
+				assert.equal(x.live.volume, level)
+				assert.equal(x.live.playing, true)
+				for (const action of ['seek', 'pause', 'play']) {
+					revision = x.playerRun({ action, revision, value: 1000 }).active
+						.revision
+					assert.equal(x.live.volume, level)
+				}
+				x.assignment.policy.rules[0].expiresAt = Date.now() + 600
+				x.host.tick()
+				assert.equal(x.live.volume, level)
+				x.playerRun({ action: 'stop', revision })
+				assert.equal(x.live.volume, level)
+			},
+		)
+test('restart reconciles failed parent stop before a new session', (t) => {
+	const x = lab(t)
+	x.live.volume = 17
+	const { revision } = x.start().active
+	x.faults.onInspect = () => {
+		delete x.faults.onInspect
+		throw Error()
+	}
+	x.parent({
+		kind: 'manage',
+		requestId: crypto.randomUUID(),
+		change: { targets: [{ room: 'den', revision }] },
+	})
+	assert.throws(x.start)
+	x.open()
+	assert.equal(x.live.mode, 'STOPPED')
+	assert.equal(x.live.volume, 17)
+	x.start()
+	assert.throws(() => x.playerRun({ action: 'stop', revision }))
+	assert.equal(x.live.playing, true)
+})
+for (const action of ['seek', 'chapter', 'pause'])
+	test(
+		'delayed position readback after ' + action + ' does not cause false stall',
+		(t) => {
+			let at = Date.now()
+			t.mock.method(Date, 'now', () => at)
+			t.mock.method(process.hrtime, 'bigint', () => BigInt(at) * 1000000n)
+			const x = lab(t)
+			x.items[0].duration = 900000
+			x.items[0].chapters = [0, 90000]
+			let { revision } = x.start().active
+			x.live.ms = 90000
+			x.host.tick()
+			x.faults.onInspect = () => {
+				if (x.live.ms === 0) {
+					x.live.ms = 90000
+					delete x.faults.onInspect
+				}
+			}
+			revision = x.playerRun({ action, revision, value: 0 }).active.revision
+			delete x.faults.onInspect
+			for (let i = 1; i <= 16; i++) {
+				at += 1000
+				x.items[0].until = at + 8000
+				if (action !== 'pause') x.live.ms = i * 1000
+				if (i % 2 === 0)
+					revision = x.playerRun({ action: 'volume', revision, value: 8 })
+						.active.revision
+				else x.host.tick()
+				assert.equal(
+					x.live.mode,
+					action === 'pause' ? 'PAUSED_PLAYBACK' : 'PLAYING',
+				)
+			}
+		},
+	)

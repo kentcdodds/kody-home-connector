@@ -5,7 +5,7 @@ import { elapsed } from './limits.mjs'
 import { randomUUID } from 'node:crypto'
 
 // Keep the UUID wire format. The high 90 random bits identify a session,
-// the low 32 bits count edits. Only Stop accepts an earlier issued revision.
+// the low 32 bits count edits. Pause and Stop alone accept earlier revisions.
 function bump(s) {
 	const n = parseInt(s.revision.slice(-8), 16) + 1
 	requireTrue(n <= 0xffffffff)
@@ -57,24 +57,28 @@ export function playback(
 			'INSERT INTO play_sessions VALUES(?,?,?) ON CONFLICT(player) DO UPDATE SET room=excluded.room,state=excluded.state',
 		).run(s.player, s.room, JSON.stringify(s))
 	}
-	function observe(s, o = output.inspect(s.room)) {
-		requireTrue(
-			o.owner === s.key && o.item === s.item && integer(o.ms, s.duration),
-		)
-		s.ms = o.ms
-		s.playing = o.playing === true
-		// A timed-out change may have left the previous written level in
-		// place. Any other physical adjustment supersedes our restoration.
-		if (s.writtenVolume !== undefined && o.volume !== s.writtenVolume) {
-			if (o.volume === s.previousVolume) s.writtenVolume = o.volume
+	// Treat volume as an observation, never an implicit target. A manual
+	// change supersedes both the last write and any planned fade or restore.
+	function observeVolume(s, level) {
+		if (s.volume !== undefined && level !== s.volume) {
+			if (level === s.previousVolume) s.writtenVolume = level
 			else {
+				s.manualLevel = true
 				delete s.originalVolume
 				delete s.writtenVolume
 				delete s.fadeBase
 			}
 		}
 		delete s.previousVolume
-		s.volume = o.volume
+		s.volume = level
+	}
+	function observe(s, o = output.inspect(s.room)) {
+		requireTrue(
+			o.owner === s.key && o.item === s.item && integer(o.ms, s.duration),
+		)
+		s.ms = o.ms
+		s.playing = o.playing === true
+		observeVolume(s, o.volume)
 		sql('INSERT OR REPLACE INTO play_positions VALUES(?,?,?)').run(
 			s.player,
 			s.item,
@@ -307,36 +311,45 @@ export function playback(
 		s.until = until
 		s.duration = media.duration
 		requireTrue(integer(s.ms, s.duration) && integer(o.volume, 100))
-		s.volume = Math.min(r.cap, s.volume ?? o.volume)
-		if (kind === 'speaker' && s.playing && end - t <= 3000) {
+		observeVolume(s, o.volume)
+		if (intent === 'start') s.volume = Math.min(r.cap, o.volume)
+		if (intent === 'volume') {
+			if (action === 'adjust') requireTrue(volume <= o.volume)
+			s.volume = Math.min(volume, r.cap)
+			if (s.volume !== o.volume) delete s.manualLevel
+		}
+		const fading =
+			kind === 'speaker' && !s.manualLevel && s.playing && end - t <= 3000
+		if (fading) {
 			s.fadeBase ??= s.volume
 			s.volume = Math.min(s.volume, Math.round((s.fadeBase * (end - t)) / 3000))
-		} else if (s.fadeBase !== undefined) {
-			s.volume = Math.min(s.fadeBase, r.cap)
-			delete s.fadeBase
-		}
+		} else delete s.fadeBase
 		if (kind === 'speaker' && s.volume !== o.volume) {
 			s.originalVolume ??= o.volume
 			s.previousVolume = s.writtenVolume
 			s.writtenVolume = s.volume
 		}
-		delete s.fresh
-		s.pending = true
-		save(s)
 		const latest = access({ ...s, fresh: o.owner === null }, verb, volume)
 		requireTrue(
 			latest.media.kind === media.kind &&
-				latest.r.cap >= s.volume &&
+				(latest.r.cap >= s.volume ||
+					(s.manualLevel && s.volume === o.volume)) &&
 				latest.r.until >= until &&
 				latest.o.generation === o.generation &&
+				latest.o.volume === o.volume &&
 				(!priorUntil || priorUntil > now()) &&
 				now() < until,
 		)
+		delete s.fresh
+		s.pending = true
+		save(s)
+		requireTrue((!priorUntil || priorUntil > now()) && now() < until)
 		output.apply(s.room, o.generation, {
 			renew,
 			intent,
 			priorUntil,
 			observedMs: o.ms,
+			fading,
 			player: s.player,
 			owner: s.key,
 			item: s.item,
@@ -375,15 +388,20 @@ export function playback(
 				s.ms > s.progressMs
 			) {
 				s.progressAt = elapsed()
-				s.progressMs = s.ms
 			} else if (elapsed() - s.progressAt >= 15000) {
 				s.pending = false
 				s.endReason = 'stalled'
 				stop(s)
 				return view(s)
 			}
+			// A delayed seek can return the old position once. Compare consecutive
+			// samples so forward motion after a backward jump still counts.
+			s.progressMs = s.ms
 		}
-		requireTrue(integer(readback.volume, r.cap) && readback.until === until)
+		requireTrue(
+			integer(readback.volume, s.manualLevel ? 100 : r.cap) &&
+				readback.until === until,
+		)
 		delete s.previous
 		s.pending = false
 		save(s)
@@ -543,9 +561,8 @@ export function playback(
 						active(s.player, s.revision)
 						const observed = observe(s)
 						requireTrue(volume <= observed.volume)
-						s.volume = volume
 						bump(s)
-						const updated = guard(s, 'adjust')
+						const updated = guard(s, 'adjust', volume)
 						return { room: s.room, state: 'changed', volume: updated.volume }
 					} catch {
 						return { room: s.room, state: 'unknown' }
@@ -663,9 +680,13 @@ export function playback(
 		},
 		pausePlayer(auth, revision) {
 			const s = current(child(auth))
-			requireTrue(!!s && s.revision === revision && !s.pending && !s.closing)
+			requireTrue(!!s && sameSession(s, revision) && !s.pending && !s.closing)
 			try {
-				return this.command(auth, revision, 'pause')
+				refresh?.(s.player)
+				const latest = active(s.player, s.revision)
+				latest.playing = false
+				bump(latest)
+				return guard(latest, 'pause')
 			} catch {
 				// A failed pause must never be followed by a playing renewal.
 				if (!stopping.has(s.key) && current(s.player)?.key === s.key) stop(s)
@@ -675,6 +696,7 @@ export function playback(
 		command(auth, revision, action, value) {
 			const player = child(auth)
 			if (action === 'stop') return this.stopPlayer(auth, revision)
+			if (action === 'pause') return this.pausePlayer(auth, revision)
 			refresh?.(player)
 			const s = active(player, revision)
 			if (output.manualOnly && s.kind === 'speaker')
@@ -722,8 +744,7 @@ export function playback(
 				)
 			switch (action) {
 				case 'play':
-				case 'pause':
-					s.playing = action === 'play'
+					s.playing = true
 					break
 				case 'seek':
 					requireTrue(integer(value, s.duration))
@@ -735,7 +756,6 @@ export function playback(
 					break
 				case 'volume':
 					requireTrue(integer(value, r.cap))
-					s.volume = value
 					break
 				case 'next':
 				case 'previous':
