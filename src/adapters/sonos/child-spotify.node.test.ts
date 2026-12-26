@@ -50,7 +50,11 @@ function fixture(
 			return new Response(`<CurrentHouseholdID>${home}</CurrentHouseholdID>`)
 		}
 		if (url.endsWith('/status/accounts'))
-			return new Response('<Accounts>' + xml + '</Accounts>')
+			return new Response(
+				'<ZPSupportInfo><Accounts Version="1">' +
+					xml +
+					'</Accounts></ZPSupportInfo>',
+			)
 		writes.push(String(init.body))
 		if (fail) return new Response('private', { status: 503 })
 		return new Response(

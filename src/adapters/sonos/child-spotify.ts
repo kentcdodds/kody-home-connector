@@ -42,6 +42,8 @@ function entries(xml: string, userId: string) {
 	const accounts: { type: string; serialNum: string; matched: boolean }[] = []
 	const xmlReader = new SaxesParser({ xmlns: false })
 	let depth = 0
+	let wrapped = false,
+		seen = false
 	let row: { type: string; serialNum: string; name?: string } | undefined
 	let reading = false
 	const reject = (): never => {
@@ -50,7 +52,15 @@ function entries(xml: string, userId: string) {
 	xmlReader.on('doctype', reject)
 	xmlReader.on('opentag', ({ name, attributes }) => {
 		depth++
-		if (depth === 1 && name !== 'Accounts') reject()
+		if (!wrapped && depth === 1 && name === 'ZPSupportInfo') {
+			wrapped = true
+			depth = 0
+			return
+		}
+		if (depth === 1) {
+			if (name !== 'Accounts' || seen) reject()
+			seen = true
+		}
 		if (reading || (name === 'Account' && depth !== 2)) reject()
 		if (depth === 2) {
 			const { Type: type, SerialNum: serialNum, Deleted: deleted } = attributes
@@ -87,6 +97,7 @@ function entries(xml: string, userId: string) {
 	})
 	try {
 		xmlReader.write(xml).close()
+		if (!seen) reject()
 	} catch {
 		reject()
 	}
