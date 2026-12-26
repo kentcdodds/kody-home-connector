@@ -162,7 +162,23 @@ export function initializeHomeConnectorSentry(env: EnvRecord = process.env) {
 		return
 	}
 
-	Sentry.init(options)
+	Sentry.init({
+		...options,
+		integrations: [
+			Sentry.httpIntegration({
+				ignoreIncomingRequests: (_, req) =>
+					!!req.url?.startsWith('/private-voice/'),
+			}),
+		],
+		beforeSend(event) {
+			if (event.request) delete event.request.data
+			return event
+		},
+		beforeSendTransaction(event) {
+			if (event.request) delete event.request.data
+			return event
+		},
+	})
 	Sentry.setTag('service', 'home-connector')
 
 	const homeConnectorId = env.HOME_CONNECTOR_ID?.trim()

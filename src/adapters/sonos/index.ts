@@ -1,3 +1,4 @@
+import { createAnnouncements } from './announcements.ts'
 import { audioClip, type ClipRequest, type ClipResult } from './clips.ts'
 import { type HomeConnectorConfig } from '../../config.ts'
 import { type HomeConnectorErrorCaptureContext } from '../../sentry.ts'
@@ -1236,6 +1237,7 @@ export function createSonosAdapter(input: {
 	}
 
 	return {
+		announcements: createAnnouncements(input.config, input.storage),
 		async scan() {
 			const result = await scanSonosPlayers(input.state, input.config)
 			return upsertDiscoveredSonosPlayers(

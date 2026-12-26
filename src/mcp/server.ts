@@ -3600,6 +3600,30 @@ export function createHomeConnectorMcpServer(input: {
 		)
 	}
 
+	const savedSchema = buildToolInputSchema({ payload: z.string().max(194000) })
+	registerTool(
+		{
+			name: 'sonos_announcements',
+			title: 'Manage private Sonos announcements',
+			description:
+				'Private parent library. JSON operations list, part, save, order, delete, undo and play. Never retry playback.',
+			inputSchema: markSecretInputFields(savedSchema.inputSchema, [
+				'payload',
+			]) as Record<string, unknown>,
+			sdkInputSchema: savedSchema.sdkInputSchema,
+			annotations: { readOnlyHint: false, idempotentHint: false },
+		},
+		async (args) => {
+			const result = await sonos.announcements.call(
+				String(args['payload']),
+				sonos.clip,
+			)
+			return structuredTextResult(
+				'Announcement request: ' + result.state,
+				result,
+			)
+		},
+	)
 	for (const cancel of [false, true]) {
 		const common = {
 			playerId: z.string().min(1),

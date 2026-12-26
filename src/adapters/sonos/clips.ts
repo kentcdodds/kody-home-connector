@@ -39,6 +39,7 @@ export type ClipResult =
 // Pin on first use for this connector process. Sonos identifies the player
 // by a URI SAN, not the common name or an IP-address SAN.
 const pins = new Map<string, string>()
+const fingerprints = new WeakMap<WebSocket, string>()
 function connect(url: string, playerId: string) {
 	// Sonos serves self-signed certificates. Scope this exception to a stored
 	// LAN destination and verify its advertised URL and UDN before any write.
@@ -63,7 +64,7 @@ function connect(url: string, playerId: string) {
 			ws.terminate()
 			return
 		}
-		pins.set(playerId, cert.fingerprint256)
+		fingerprints.set(ws, cert.fingerprint256)
 	})
 	return ws
 }
@@ -126,6 +127,12 @@ export async function audioClip(
 						!player.capabilities.includes('AUDIO_CLIP')
 					)
 						return finish({ state: 'unsupported' })
+					const fingerprint = fingerprints.get(ws)
+					if (fingerprint) {
+						const pinned = pins.get(playerId)
+						if (pinned && pinned !== fingerprint) return lost()
+						pins.set(playerId, fingerprint)
+					}
 					const cancel = 'clipId' in input
 					// CUSTOM is output-only. A streamUrl implies a custom clip.
 					const options = cancel
