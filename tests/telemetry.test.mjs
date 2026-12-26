@@ -7,7 +7,7 @@ import { initializeHomeConnectorSentry } from '../src/sentry.ts'
 test('serialized diagnostics retain timings and error locations without request data', async (t) => {
 	const sent = []
 	initializeHomeConnectorSentry(
-		{ SENTRY_DSN: 'https://public@example.invalid/1' },
+		{ CHILD_PLAYBACK: '1', SENTRY_DSN: 'https://public@example.invalid/1' },
 		() => ({
 			send: async (envelope) => {
 				sent.push(JSON.stringify(envelope))

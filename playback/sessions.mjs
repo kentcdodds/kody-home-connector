@@ -1,7 +1,25 @@
 // Private NAS module. Only the authenticated service supplies principals and
 // resolves opaque catalog IDs. No URL, title or adapter error crosses this API.
 import { editUpcoming, initialize, shuffle, transition } from './queue.mjs'
+import { elapsed } from './limits.mjs'
 import { randomUUID } from 'node:crypto'
+
+// Keep the UUID wire format. The high 90 random bits identify a session,
+// the low 32 bits count edits. Only Stop accepts an earlier issued revision.
+function bump(s) {
+	const n = parseInt(s.revision.slice(-8), 16) + 1
+	requireTrue(n <= 0xffffffff)
+	s.revision = s.revision.slice(0, -8) + n.toString(16).padStart(8, '0')
+}
+function sameSession(s, revision) {
+	return (
+		typeof revision === 'string' &&
+		revision.length === 36 &&
+		revision.slice(0, -8) === s.revision.slice(0, -8) &&
+		/^[a-f0-9]{8}$/.test(revision.slice(-8)) &&
+		revision <= s.revision
+	)
+}
 
 const refuse = () => {
 	throw new Error('Playback unavailable')
@@ -45,11 +63,17 @@ export function playback(
 		)
 		s.ms = o.ms
 		s.playing = o.playing === true
-		// A physical adjustment cancels our claim to restore the old volume.
-		if (s.fadeLevel !== undefined && o.volume !== s.fadeLevel) {
-			delete s.fadeBase
-			delete s.fadeLevel
+		// A timed-out change may have left the previous written level in
+		// place. Any other physical adjustment supersedes our restoration.
+		if (s.writtenVolume !== undefined && o.volume !== s.writtenVolume) {
+			if (o.volume === s.previousVolume) s.writtenVolume = o.volume
+			else {
+				delete s.originalVolume
+				delete s.writtenVolume
+				delete s.fadeBase
+			}
 		}
+		delete s.previousVolume
 		s.volume = o.volume
 		sql('INSERT OR REPLACE INTO play_positions VALUES(?,?,?)').run(
 			s.player,
@@ -104,10 +128,10 @@ export function playback(
 			}
 			// Pause retains the URI. Stop it explicitly before releasing ownership.
 			const restore =
-				s.fadeBase !== undefined &&
-				s.fadeLevel === o.volume &&
-				s.fadeBase !== o.volume
-					? { from: o.volume, to: Math.min(s.cap, s.fadeBase) }
+				s.originalVolume !== undefined &&
+				s.writtenVolume === o.volume &&
+				s.originalVolume !== o.volume
+					? { from: o.volume, to: s.originalVolume }
 					: undefined
 			if (
 				!speaker ||
@@ -118,7 +142,7 @@ export function playback(
 				requireTrue(speaker || !s.stopSent)
 				s.stopSent = true
 				persistClose(s)
-				output.stop(s.room, s.key, o.generation, s.item, restore)
+				output.stop(s.room, s.key, o.generation, s.item, restore, o.uri)
 				const after = output.inspect(s.room)
 				requireTrue(
 					after.owner === null ||
@@ -127,12 +151,13 @@ export function playback(
 							after.owner === s.key &&
 							after.item === s.item &&
 							after.playing === false &&
-							after.mode !== 'PAUSED_PLAYBACK'),
+							after.mode !== 'PAUSED_PLAYBACK' &&
+							(!restore || after.volume !== restore.from)),
 				)
 			}
 		} else requireTrue(o.owner === null || id(o.owner))
 		// Drop local ownership metadata only. This never writes to a device.
-		output.release?.(s.room, s.key)
+		output.release?.(s.room, s.key, o.uri)
 		allowance.close(s.key)
 		if (!s.pending && s.revision) {
 			const result = { ...view(s), playing: false, remaining: 0 }
@@ -286,11 +311,14 @@ export function playback(
 		if (kind === 'speaker' && s.playing && end - t <= 3000) {
 			s.fadeBase ??= s.volume
 			s.volume = Math.min(s.volume, Math.round((s.fadeBase * (end - t)) / 3000))
-			s.fadeLevel = s.volume
 		} else if (s.fadeBase !== undefined) {
 			s.volume = Math.min(s.fadeBase, r.cap)
 			delete s.fadeBase
-			delete s.fadeLevel
+		}
+		if (kind === 'speaker' && s.volume !== o.volume) {
+			s.originalVolume ??= o.volume
+			s.previousVolume = s.writtenVolume
+			s.writtenVolume = s.volume
 		}
 		delete s.fresh
 		s.pending = true
@@ -323,6 +351,38 @@ export function playback(
 				: { path: '/play-on/stream/' + s.ticket }),
 		})
 		const readback = observe(s)
+		requireTrue(!readback.previous)
+		if (intent === 'pause') {
+			requireTrue(
+				readback.playing === false &&
+					(!output.manualOnly ||
+						['PAUSED_PLAYBACK', 'STOPPED', 'NO_MEDIA_PRESENT'].includes(
+							readback.mode,
+						)),
+			)
+		}
+		if (output.manualOnly) {
+			if (readback.terminal) {
+				s.pending = false
+				stop(s)
+				return view(s)
+			}
+			if (
+				!readback.playing ||
+				s.previous ||
+				['start', 'seek', 'chapter'].includes(intent) ||
+				s.progressAt === undefined ||
+				s.ms > s.progressMs
+			) {
+				s.progressAt = elapsed()
+				s.progressMs = s.ms
+			} else if (elapsed() - s.progressAt >= 15000) {
+				s.pending = false
+				s.endReason = 'stalled'
+				stop(s)
+				return view(s)
+			}
+		}
 		requireTrue(integer(readback.volume, r.cap) && readback.until === until)
 		delete s.previous
 		s.pending = false
@@ -331,6 +391,7 @@ export function playback(
 	}
 	function view(s) {
 		return {
+			...(s.endReason && { endReason: s.endReason }),
 			remaining: Math.max(0, s.end - now()),
 			cap: s.cap,
 			room: s.room,
@@ -463,7 +524,12 @@ export function playback(
 				)
 				requireTrue(choices.length === 1)
 				const s = byRoom(choices[0].id)
-				requireTrue(!!s && revision === s.revision)
+				requireTrue(
+					!!s &&
+						(volume === undefined
+							? sameSession(s, revision)
+							: revision === s.revision),
+				)
 				return s
 			})
 			requireTrue(new Set(matches.map((s) => s.key)).size === matches.length)
@@ -478,7 +544,7 @@ export function playback(
 						const observed = observe(s)
 						requireTrue(volume <= observed.volume)
 						s.volume = volume
-						s.revision = randomUUID()
+						bump(s)
 						const updated = guard(s, 'adjust')
 						return { room: s.room, state: 'changed', volume: updated.volume }
 					} catch {
@@ -560,7 +626,7 @@ export function playback(
 				key: randomUUID(),
 				ticket: randomUUID(),
 				fresh: true,
-				revision: randomUUID(),
+				revision: randomUUID().slice(0, -8) + '00000000',
 			})
 			if (original) {
 				session.original = original.slice()
@@ -583,7 +649,7 @@ export function playback(
 			const s = current(player)
 			requireTrue(
 				!!s &&
-					s.revision === revision &&
+					sameSession(s, revision) &&
 					!s.pending &&
 					!s.closing &&
 					s.until > now(),
@@ -608,6 +674,7 @@ export function playback(
 		},
 		command(auth, revision, action, value) {
 			const player = child(auth)
+			if (action === 'stop') return this.stopPlayer(auth, revision)
 			refresh?.(player)
 			const s = active(player, revision)
 			if (output.manualOnly && s.kind === 'speaker')
@@ -615,7 +682,7 @@ export function playback(
 					!['repeat', 'shuffle', 'edit', 'undo', 'select'].includes(action),
 				)
 			const { media, r } = access(s, action, value)
-			if (action === 'stop' || action === 'tablet') {
+			if (action === 'tablet') {
 				const { owned, ...result } = stop(s)
 				requireTrue(owned)
 				sql('DELETE FROM play_returns WHERE player=?').run(player)
@@ -643,7 +710,7 @@ export function playback(
 				}
 				const { r } = access(s, action)
 				s.end = Math.min(r.until, s.sleepUntil ?? Infinity)
-				s.revision = randomUUID()
+				bump(s)
 				save(s)
 				return view(s)
 			}
@@ -681,7 +748,7 @@ export function playback(
 				default:
 					refuse()
 			}
-			s.revision = randomUUID()
+			bump(s)
 			return guard(s, action, value)
 		},
 		// Bind peer via the adapter, never a request header. Reauthorize each
@@ -776,7 +843,7 @@ export function playback(
 						}
 						access(s)
 						s.ticket = randomUUID()
-						s.revision = randomUUID()
+						bump(s)
 						s.playing = true
 					}
 					dispatch(s, !o.ended)

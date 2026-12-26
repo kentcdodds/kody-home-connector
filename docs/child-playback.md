@@ -74,15 +74,21 @@ Each receiver serializes operations. Revocation changes its generation and
 removes the stream immediately. A timed-out request also invalidates the shared
 operation flag. Check both immediately before each write. Already dispatched
 SOAP writes cannot be recalled. Stop requires a fresh match to the pinned, solo
-receiver and exact owned URI, including when paused. Restore a faded volume only
-after confirming the same URI is stopped at the last faded level. A physical
-change cancels restoration. Player and group status omit private references.
+receiver and exact owned URI, including when paused. Load the new URI before
+adjusting volume. Save the original level before the first change, lower it to
+the cap before Play and restore it only on a verified stopped receiver at the
+last level we wrote. This applies to failed setup, interrupted transitions,
+expiry and ordinary endings. A physical adjustment supersedes our restoration.
+Keep the previous URI until the new one is observed. The separate Sonos status
+change keeps private media references out of player and group reports.
 
 Emergency Stop fences the session in memory before attempting storage. A failed
 progress, receipt or session write cannot veto the physical Stop. A one-use,
-revision-bound Stop can retain its receipt in memory during a write outage.
-Other writes still require durable receipts. After a restart no grant survives
-and all stored sessions must be reconciled.
+session-bound Stop can retain its receipt in memory during a write outage. Only
+Stop accepts older revisions of the same session. The UUID contains a random
+session prefix and a 32-bit edit counter. Other commands require the exact
+revision. After a restart no grant survives and all stored sessions must be
+reconciled.
 
 Each grant and stream carries a monotonic deadline. A one-second or larger
 difference between wall and elapsed time invalidates it. Fresh authorization is
@@ -132,7 +138,10 @@ Only explicit start, resume or advance can issue Play. A physical state change
 during a write cancels it. A new URI normally reports STOPPED before Play.
 Require readback of the requested start position. A physical Stop that leaves
 the same stopped state, URI and position is indistinguishable from setup. A lost
-Pause falls back to terminating our own session.
+Pause or an acknowledgement without paused or stopped readback fences delivery
+and terminates our own session. After 15 seconds without position progress while
+playing, end the session and report a stall to the tablet. Stationary
+observations never grant additional prefetch credit.
 
 Before enabling, independently review this revision. In a separately approved
 test measure startup, seek and pause/resume on the actual speaker, verify that

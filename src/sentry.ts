@@ -173,7 +173,8 @@ export function initializeHomeConnectorSentry(
 		integrations: [
 			Sentry.httpIntegration({
 				ignoreIncomingRequests: (_, req) =>
-					req.url?.split('?')[0] === '/private/child-playback' ||
+					(env.CHILD_PLAYBACK === '1' &&
+						req.url?.split('?')[0] === '/private/child-playback') ||
 					!!req.url?.startsWith('/private-voice/'),
 			}),
 		],

@@ -87,7 +87,7 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			}
 		}
 		const owned = [state, state?.previous].find((s) => s && s.uri === live.uri)
-		if (!owned)
+		if (!owned || owned.revoked)
 			return {
 				...live,
 				owner: live.idle ? null : 'occupied',
@@ -104,12 +104,20 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			// Readback must remain available during storage failure. Persisting an
 			// actual change of intent is still mandatory before starting or renewing.
 			try {
-				save(room, { ...owned, ms, at: now(), playedMs, playing: live.playing })
+				save(room, {
+					...owned,
+					previous: undefined,
+					ms,
+					at: now(),
+					playedMs,
+					playing: live.playing,
+				})
 			} catch {}
 		}
 		return {
 			...live,
 			owner: owned.owner,
+			previous: owned !== state,
 			item: owned.item,
 			until: owned.until,
 			playedMs,
@@ -148,12 +156,13 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 				uri,
 				media,
 			})
-			save(room, { ...state, started: true })
+			// Keep both candidate URIs until inspection confirms the transition.
+			save(room, { ...state, started: true, previous: prior })
 		},
-		stop(room, key, generation, item, restore) {
+		stop(room, key, generation, item, restore, uri) {
 			const prior = saved(room)
 			const match = [prior, prior?.previous].find(
-				(s) => s && s.owner === key && s.item === item,
+				(s) => s && s.owner === key && s.item === item && s.uri === uri,
 			)
 			if (!match) throw Error()
 			call(room, 'apply', generation, match.uri, {
@@ -165,10 +174,14 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 		revoke(room) {
 			call(room, 'revoke')
 		},
-		release(room) {
+		release(room, key, uri) {
 			call(room, 'revoke')
 			const prior = saved(room)
-			if (prior) save(room, { uri: prior.uri, revoked: true })
+			const match = [prior, prior?.previous].find(
+				(s) => s && s.uri === uri && (s.owner === key || s.revoked),
+			)
+			if (match) save(room, { uri: match.uri, revoked: true })
+			else db.prepare('DELETE FROM receivers WHERE room=?').run(room)
 		},
 	}
 }

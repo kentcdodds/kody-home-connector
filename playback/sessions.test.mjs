@@ -331,7 +331,7 @@ test('recheck permission extension, reduction and withdrawal after restart', (t)
 	assert.equal(d.owner, null)
 	assert.throws(() => start())
 })
-test('parent sees active sessions, alias resolution, no stale or ambiguous stop', (t) => {
+test('parent sees active sessions, alias resolution, no stale volume or ambiguous stop', (t) => {
 	const { api, start, d, rooms, advance } = lab(t)
 	const s = start()
 	rooms[0].aliases = ['reading']
@@ -343,7 +343,7 @@ test('parent sees active sessions, alias resolution, no stale or ambiguous stop'
 		10,
 	)
 	assert.equal(d.ms, 700)
-	assert.throws(() => api.manage('mom', { targets: [s] }))
+	assert.throws(() => api.manage('mom', { targets: [s], volume: 9 }))
 	const target = { room: 'Reading', revision: api.status('kid').revision }
 	rooms[1].aliases = ['reading']
 	assert.throws(() => api.manage('mom', { targets: [target] }))

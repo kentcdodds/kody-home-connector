@@ -133,10 +133,11 @@ async function main() {
 	const handler = createRequestListener(
 		async (request) => {
 			try {
-				if (new URL(request.url).pathname === '/private/child-playback') {
-					return (
-						playback?.handle(request) ?? new Response(null, { status: 404 })
-					)
+				if (
+					playback &&
+					new URL(request.url).pathname === '/private/child-playback'
+				) {
+					return playback.handle(request)
 				}
 				const oauthResponse = await oauth.handle(request)
 				if (oauthResponse) return oauthResponse

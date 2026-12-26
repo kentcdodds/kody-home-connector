@@ -249,10 +249,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 			}
 			return
 		}
-		if (before.volume !== cmd.volume) {
-			await check()
-			await setVolume(cmd.volume)
-		}
+		// Establish a recoverable owned URI before changing the room level.
 		if (cmd.uri !== uri) {
 			await write(
 				'SetAVTransportURI',
@@ -261,6 +258,10 @@ export function sonos(room, send = fetch, now = Date.now) {
 					'</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>',
 			)
 			uri = cmd.uri
+		}
+		if (before.volume !== cmd.volume) {
+			await check()
+			await setVolume(cmd.volume)
 		}
 		if (!cmd.renew) {
 			const after = await check()

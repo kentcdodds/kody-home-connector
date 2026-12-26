@@ -66,11 +66,14 @@ function lab(t) {
 			throw Error()
 		}
 		writes.push(cmd)
+		if (faults.ignored && faults.ignored === (cmd.stop ? 'stop' : cmd.intent))
+			return
 		if (cmd.stop) {
 			if (cmd.restore && cmd.restore.from === live.volume)
 				live.volume = cmd.restore.to
 			live.mode = 'STOPPED'
 			live.playing = false
+			if (faults.afterWrite) throw Error()
 			return
 		}
 		Object.assign(live, {
@@ -81,6 +84,10 @@ function lab(t) {
 			mode: cmd.playing ? 'PLAYING' : 'PAUSED_PLAYBACK',
 			ms: cmd.ms,
 		})
+		if (faults.afterWrite) {
+			faults.afterWrite = false
+			throw Error()
+		}
 	}
 	const open = () =>
 		supervisor(db, config, call, () => {
@@ -113,6 +120,7 @@ function lab(t) {
 		host.run({ issuer: 'home', expires: Date.now() + 8000, action })
 	return {
 		db,
+		items,
 		start,
 		playerRun,
 		parent,
@@ -210,10 +218,14 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 			return new Response('ok')
 		}
 		if (['Stop', 'Play', 'Seek', 'SetVolume'].includes(action)) {
-			if (action === 'Play') plays++
+			if (action === 'Play') {
+				assert.ok(volume <= 8)
+				plays++
+			}
 			if (action === 'Seek') onSeek()
 			writes++
 			if (action === 'Stop') afterStop()
+			if (action === 'SetVolume') assert.equal(uri, 'child')
 			if (action === 'SetVolume')
 				volume = Number(init.body.match(/<DesiredVolume>([0-9]+)</)[1])
 			return new Response('ok')
@@ -361,6 +373,26 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 			}
 		},
 	)
+	await t.test(
+		'high starting volume is lowered after loading our URI and before Play',
+		async () => {
+			uri = ''
+			mode = 'STOPPED'
+			volume = 20
+			plays = 0
+			const g = (await driver.inspect()).generation
+			await driver.apply(g, null, {
+				uri: 'child',
+				ms: 0,
+				playing: true,
+				volume: 8,
+				intent: 'start',
+				until: Date.now() + 3000,
+			})
+			assert.equal(plays, 1)
+			assert.equal(volume, 8)
+		},
+	)
 	await t.test('only the root device UDN proves identity', async () => {
 		device =
 			'<root><device><UDN>uuid:TEST</UDN><deviceList><device><UDN>uuid:MEDIA</UDN></device></deviceList></device></root>'
@@ -438,7 +470,9 @@ for (const poll of [false, true])
 		const count = writes.length
 		if (poll) parent({ kind: 'listening' })
 		host.tick()
-		assert.equal(writes.length, count)
+		assert.equal(writes.length, count + 1)
+		assert.equal(writes.at(-1).stop, true)
+		assert.equal(live.volume, 20)
 		assert.equal(parent({ kind: 'listening' }).items.length, 0)
 	})
 test('parent stop permits a second handoff only over the same stopped URI', (t) => {
@@ -590,7 +624,7 @@ for (const changed of [true, false])
 		if (changed) live.volume = 4
 		assignment.policy.rules = []
 		host.tick()
-		assert.equal(live.volume, changed ? 4 : 12)
+		assert.equal(live.volume, changed ? 4 : 20)
 	})
 
 import { roomController } from './controller.mjs'
@@ -740,5 +774,243 @@ test('an already stopped receiver at the unchanged fade level is restored', (t) 
 	live.mode = 'STOPPED'
 	live.playing = false
 	host.tick()
-	assert.equal(live.volume, 12)
+	assert.equal(live.volume, 20)
+})
+
+test('acknowledged but ineffective Pause fences and stops', (t) => {
+	const x = lab(t),
+		{ revision } = x.start().active
+	x.faults.ignored = 'pause'
+	assert.throws(() => x.playerRun({ action: 'pause', revision }))
+	x.host.tick()
+	assert.equal(x.live.mode, 'STOPPED')
+	assert.equal(x.live.volume, 20)
+})
+for (const parent of [true, false])
+	test(
+		'same-session Stop survives volume revision, never replacement ' + parent,
+		(t) => {
+			const x = lab(t),
+				{ revision } = x.start().active
+			const stop = () =>
+				parent
+					? x.parent({
+							kind: 'manage',
+							requestId: crypto.randomUUID(),
+							change: { targets: [{ room: 'den', revision }] },
+						})
+					: x.playerRun({ action: 'stop', revision })
+			x.playerRun({ action: 'volume', revision, value: 6 })
+			assert.throws(() => x.playerRun({ action: 'volume', revision, value: 7 }))
+			stop()
+			assert.equal(x.live.mode, 'STOPPED')
+			assert.equal(x.live.volume, 20)
+			x.start()
+			assert.throws(stop)
+			assert.equal(x.live.playing, true)
+		},
+	)
+for (const why of [
+	'setup',
+	'policy',
+	'restart',
+	'failedVolume',
+	'external',
+	'tablet',
+	'changed',
+	'takeover',
+])
+	test('preserve pre-session volume on ' + why, (t) => {
+		const x = lab(t)
+		if (why === 'setup') {
+			x.faults.afterWrite = true
+			assert.throws(x.start)
+		} else {
+			const { revision } = x.start().active
+			assert.equal(x.live.volume, 12)
+			if (why === 'failedVolume') {
+				x.faults.timeout = true
+				assert.throws(() =>
+					x.playerRun({ action: 'volume', revision, value: 5 }),
+				)
+			} else {
+				const next = x.playerRun({
+					action: 'volume',
+					revision,
+					value: 7,
+				}).active
+				if (why === 'changed') x.live.volume = 9
+				if (why === 'takeover') x.live.uri = 'adult'
+				if (why === 'external') {
+					x.live.playing = false
+					x.live.mode = 'STOPPED'
+				}
+				if (why === 'restart') x.open()
+				else if (why === 'tablet')
+					x.playerRun({ action: 'tablet', revision: next.revision })
+				else {
+					x.assignment.policy.rules = []
+					x.host.tick()
+				}
+			}
+		}
+		assert.equal(
+			x.live.volume,
+			why === 'changed' ? 9 : why === 'takeover' ? 7 : 20,
+		)
+		assert.equal(x.live.playing, why === 'takeover')
+	})
+test('stationary playing receiver ends with position and a stall notice', (t) => {
+	let at = Date.now()
+	t.mock.method(Date, 'now', () => at)
+	t.mock.method(process.hrtime, 'bigint', () => BigInt(at) * 1000000n)
+	const x = lab(t)
+	let { revision } = x.start().active
+	// Fresh synchronous approvals and volume edits cannot mask a stall.
+	for (let i = 1; i <= 15; i++) {
+		at += 1000
+		x.items[0].until = at + 8000
+		if (i % 2 === 0)
+			revision = x.playerRun({ action: 'volume', revision, value: 8 }).active
+				.revision
+		else x.host.tick()
+		assert.equal(x.live.playing, i < 15)
+	}
+	const snapshot = x.playerRun({ action: 'status', item: 'book' })
+	assert.equal(x.live.playing, false)
+	assert.equal(snapshot.returned.endReason, 'stalled')
+	assert.equal(snapshot.returned.ms, 12000)
+})
+
+// Exercise the public bridge with real in-memory SQLite and simulated receivers.
+// Failures can reject a command or leave its result uncertain. In either case
+// the next clean observation must reconcile without taking over another owner.
+test('receiver states × player and parent commands × delivery failures', () => {
+	const states = [
+		'idle',
+		'playing',
+		'paused',
+		'stopped',
+		'adult',
+		'grouped',
+		'revoked',
+		'closing',
+		'reboot',
+	]
+	const commands = [
+		'start',
+		'play',
+		'pause',
+		'volume',
+		'seek',
+		'chapter',
+		'next',
+		'previous',
+		'select',
+		'shuffle',
+		'repeat',
+		'sleep',
+		'undo',
+		'edit',
+		'stop',
+		'tablet',
+		'status',
+		'listening',
+		'parentStop',
+		'parentVolume',
+		'tick',
+	]
+	const failures = [
+		'none',
+		'offline',
+		'read',
+		'timeout',
+		'afterWrite',
+		'ignored',
+		'readOnly',
+		'stale',
+	]
+	for (const state of states)
+		for (const command of commands)
+			for (const failure of failures) {
+				const label = [state, command, failure].join('/')
+				const x = lab({ after() {} })
+				try {
+					let revision =
+						state === 'idle' ? crypto.randomUUID() : x.start().active.revision
+					if (state === 'paused')
+						revision = x.playerRun({ action: 'pause', revision }).active
+							.revision
+					if (state === 'stopped')
+						Object.assign(x.live, { mode: 'STOPPED', playing: false })
+					if (state === 'adult') x.live.uri = 'adult'
+					if (state === 'grouped') x.faults.offline = true
+					if (state === 'revoked') x.assignment.policy.rules = []
+					if (state === 'closing') {
+						x.faults.offline = true
+						assert.throws(() => x.playerRun({ action: 'stop', revision }))
+						x.faults.offline = false
+					}
+					if (state === 'reboot') x.open()
+					const before = x.writes.length
+					if (failure === 'readOnly') x.db.exec('PRAGMA query_only=ON')
+					if (failure === 'stale') revision = crypto.randomUUID()
+					if (failure === 'read')
+						x.faults.onInspect = () => {
+							delete x.faults.onInspect
+							throw Error()
+						}
+					if (failure === 'ignored')
+						x.faults.ignored =
+							command === 'parentVolume'
+								? 'volume'
+								: command === 'parentStop'
+									? 'stop'
+									: command
+					if (['timeout', 'afterWrite', 'offline'].includes(failure))
+						x.faults[failure] = true
+					try {
+						if (command === 'tick') x.host.tick()
+						else if (command === 'start') x.start()
+						else if (command === 'listening') x.parent({ kind: 'listening' })
+						else if (command.startsWith('parent'))
+							x.parent({
+								kind: 'manage',
+								requestId: crypto.randomUUID(),
+								change: {
+									targets: [{ room: 'den', revision }],
+									volume: command === 'parentVolume' ? 5 : undefined,
+								},
+							})
+						else x.playerRun({ action: command, revision, value: 5 })
+					} catch (e) {
+						if (e.code === 'ERR_ASSERTION') throw e
+					}
+					const effects = x.writes.slice(before)
+					if (['adult', 'grouped'].includes(state))
+						assert.equal(effects.length, 0, label)
+					if (['stopped', 'revoked', 'closing'].includes(state))
+						assert.ok(
+							effects.every((w) => w.stop),
+							label,
+						)
+					if (state === 'paused' && command !== 'play')
+						assert.ok(
+							effects.every((w) => !w.playing),
+							label,
+						)
+					if (x.live.playing && state !== 'adult')
+						assert.ok(x.live.volume <= 12, label)
+					x.db.exec('PRAGMA query_only=OFF')
+					Object.keys(x.faults).forEach((k) => delete x.faults[k])
+					x.assignment.policy.rules = []
+					x.host.tick()
+					x.host.tick()
+					assert.equal(x.live.playing, state === 'adult', label)
+					assert.equal(x.live.volume, state === 'adult' ? 12 : 20, label)
+					if (state === 'adult') assert.equal(x.writes.length, before, label)
+				} finally {
+					x.db.close()
+				}
+			}
 })
