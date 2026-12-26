@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { createHomeConnectorStorage } from '../../storage/index.ts'
 import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
@@ -77,7 +78,34 @@ it('serializes competing saves, persists encrypted clips, and scopes in-flight s
 		})
 	}
 	try {
-		for (let i = 0; i < 14; i++) expect((await save(i)).revision).toBe(i + 1)
+		const upload = randomUUID()
+		const write = {
+			action: 'save',
+			upload,
+			revision: 0,
+			name: 'Example',
+			rooms: ['den'],
+			volume: 35,
+		}
+		await call({
+			action: 'part',
+			upload,
+			part: 0,
+			data: wav().toString('base64'),
+		})
+		const fixture = new DatabaseSync(config.dbPath)
+		try {
+			fixture.exec(
+				"CREATE TRIGGER fail_save BEFORE INSERT ON sonos_libraries BEGIN SELECT RAISE(ABORT, 'test'); END",
+			)
+			expect((await call(write)).state).toBe('unavailable')
+			fixture.exec('DROP TRIGGER fail_save')
+			expect((await call(write)).revision).toBe(1)
+			expect((await call({ ...write, revision: 1 })).state).toBe('unavailable')
+		} finally {
+			fixture.close()
+		}
+		for (let i = 1; i < 14; i++) expect((await save(i)).revision).toBe(i + 1)
 		expect(
 			(await Promise.all([save(14), save(14)])).map((x) => x.state).sort(),
 		).toEqual(['changed', 'ok'])

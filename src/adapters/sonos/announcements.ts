@@ -240,7 +240,6 @@ export function createAnnouncements(
 						let ms = existing?.ms
 						if (op.upload) {
 							const data = uploads.get(op.upload)?.parts.join('')
-							uploads.delete(op.upload)
 							if (!data) throw Error()
 							ms = Math.ceil((recording(data).length - 44) / 32)
 							await db
@@ -323,6 +322,8 @@ export function createAnnouncements(
 			}
 		}
 		if ('removed' in result) {
+			// Staged parts must survive a failed database commit until their expiry.
+			if (op.action === 'save' && op.upload) uploads.delete(op.upload)
 			deleted = result.removed
 			if (deleted) expire(15000)
 			return {
