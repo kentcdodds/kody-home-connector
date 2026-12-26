@@ -199,6 +199,39 @@ function matchByIdOrTitle<
 	return null
 }
 
+// The receiver can echo its URL into track metadata as well as URI fields.
+function publicStatus<
+	T extends {
+		currentUri: string | null
+		trackUri: string | null
+		trackTitle: string | null
+		trackAlbum: string | null
+		trackArtist: string | null
+	},
+>(status: T): T {
+	if (
+		[
+			status.currentUri,
+			status.trackUri,
+			status.trackTitle,
+			status.trackAlbum,
+			status.trackArtist,
+		].some(
+			(value) => value && /\/(?:play-on\/stream|private-voice)\//i.test(value),
+		)
+	) {
+		return {
+			...status,
+			currentUri: null,
+			trackUri: null,
+			trackTitle: null,
+			trackArtist: null,
+			trackAlbum: null,
+		}
+	}
+	return status
+}
+
 export function createSonosAdapter(input: {
 	config: HomeConnectorConfig
 	state: HomeConnectorState
@@ -1317,10 +1350,10 @@ export function createSonosAdapter(input: {
 			}
 		},
 		async getPlayerStatus(playerId?: string) {
-			return await getPlayerStatus(playerId)
+			return publicStatus(await getPlayerStatus(playerId))
 		},
 		async getGroupStatus(groupId: string, playerId?: string) {
-			return await getGroupStatus(groupId, playerId)
+			return publicStatus(await getGroupStatus(groupId, playerId))
 		},
 		async play(playerId?: string) {
 			await play(playerId)
