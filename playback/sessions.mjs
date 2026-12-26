@@ -1,0 +1,677 @@
+// Private NAS module. Only the authenticated service supplies principals and
+// resolves opaque catalog IDs. No URL, title or adapter error crosses this API.
+import { editUpcoming, initialize, shuffle, transition } from './queue.mjs'
+import { randomUUID } from 'node:crypto'
+
+const refuse = () => {
+	throw new Error('Playback unavailable')
+}
+const requireTrue = (value) => {
+	if (value !== true) refuse()
+}
+const integer = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max
+const id = (value) =>
+	typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)
+// reserve() must atomically reserve through until across ALL playback paths,
+// keyed by session, and settle previous intervals idempotently on observation.
+// The receiver must compare generation, ownership and safety locally at apply.
+// Both ports below are synchronous local state machines, never network calls.
+export function playback(
+	db,
+	{ now, identify, rooms, catalog, allowance, output, permit, refresh },
+) {
+	db.exec(`
+    CREATE TABLE IF NOT EXISTS play_returns(player TEXT PRIMARY KEY,state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS play_sessions(player TEXT PRIMARY KEY, room TEXT UNIQUE, state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS play_positions(player TEXT, item TEXT, ms INTEGER, PRIMARY KEY(player,item));
+  `)
+	const sql = (s) => db.prepare(s)
+	const parse = (row) => row && initialize(JSON.parse(row.state))
+	const current = (player) =>
+		parse(sql('SELECT state FROM play_sessions WHERE player=?').get(player))
+	const position = (player, item) =>
+		sql('SELECT ms FROM play_positions WHERE player=? AND item=?').get(
+			player,
+			item,
+		)?.ms ?? 0
+	function save(s) {
+		sql(
+			'INSERT INTO play_sessions VALUES(?,?,?) ON CONFLICT(player) DO UPDATE SET room=excluded.room,state=excluded.state',
+		).run(s.player, s.room, JSON.stringify(s))
+	}
+	function observe(s, o = output.inspect(s.room)) {
+		requireTrue(
+			o.owner === s.key && o.item === s.item && integer(o.ms, s.duration),
+		)
+		s.ms = o.ms
+		s.playing = o.playing === true
+		s.volume = o.volume
+		sql('INSERT OR REPLACE INTO play_positions VALUES(?,?,?)').run(
+			s.player,
+			s.item,
+			s.ms === s.duration ? 0 : s.ms,
+		)
+		allowance.observe(s.key, o.playedMs)
+		return o
+	}
+	function stop(s) {
+		if (!s) return
+		// Invalidate delivery before attempting I/O. Retain a fence on ambiguity.
+		s.closing = true
+		save(s)
+		output.revoke?.(s.room)
+		const o = output.inspect(s.room)
+		if (o.owner === s.key) {
+			const speaker = s.kind === 'speaker'
+			// A transition may have been fenced after reservation but before the
+			// adapter switched. Only the previously confirmed item is also ours.
+			if (s.pending && s.previous && o.item === s.previous.item) {
+				Object.assign(s, s.previous)
+				delete s.previous
+			}
+			requireTrue(o.item === s.item)
+			try {
+				observe(s, o)
+			} catch {
+				// A budget or progress failure must never suppress a confirmed stop.
+				s.playing = false
+			}
+			if (speaker) {
+				requireTrue(
+					o.solo === true &&
+						o.recording === false &&
+						o.safe === true &&
+						o.item === s.item &&
+						typeof o.playing === 'boolean',
+				)
+			}
+			// A paused or ended Sonos item has no successor in the device queue.
+			// Reconcile an uncertain write only after observing our playing item anew.
+			if (!speaker || o.playing) {
+				requireTrue(speaker || !s.stopSent)
+				s.stopSent = true
+				save(s)
+				output.stop(s.room, s.key, o.generation, s.item)
+				const after = output.inspect(s.room)
+				requireTrue(
+					after.owner === null ||
+						(id(after.owner) && after.owner !== s.key) ||
+						(speaker &&
+							after.owner === s.key &&
+							after.item === s.item &&
+							after.playing === false),
+				)
+			}
+		} else requireTrue(o.owner === null || id(o.owner))
+		// Drop local ownership metadata only. This never writes to a device.
+		output.release?.(s.room, s.key)
+		allowance.close(s.key)
+		if (!s.pending && s.revision) {
+			const result = { ...view(s), playing: false, remaining: 0 }
+			sql('INSERT OR REPLACE INTO play_returns VALUES(?,?)').run(
+				s.player,
+				JSON.stringify(result),
+			)
+		}
+		sql('DELETE FROM play_sessions WHERE player=?').run(s.player)
+		return {
+			item: s.item,
+			ms: s.ms,
+			playing: s.playing,
+			owned: o.owner === s.key,
+		}
+	}
+	function access(s, action = 'play', volume) {
+		const room = rooms().find((x) => x.id === s.room)
+		requireTrue(!!room)
+		const media = catalog(s.player, s.item)
+		requireTrue(
+			media?.approved === true &&
+				integer(media.duration, Number.MAX_SAFE_INTEGER) &&
+				media.duration > 0,
+		)
+		if (media.kind === 'spotify') {
+			const a = media.spotify
+			requireTrue(
+				a?.player === s.player &&
+					id(a.account) &&
+					a.connected === true &&
+					a.bound === true &&
+					a.premium === true &&
+					a.explicitBlocked === true &&
+					a.available === true &&
+					a.privatePool === true &&
+					a.explicit === false &&
+					/^[a-zA-Z0-9]{22}$/.test(a.track) &&
+					s.item === 'spotify_' + a.track &&
+					(!s.account || s.account === a.account),
+			)
+			requireTrue(
+				!sql('SELECT state FROM play_sessions')
+					.all()
+					.some((row) => {
+						const other = parse(row)
+						return other.key !== s.key && other.account === a.account
+					}),
+			)
+		} else requireTrue(media.local === true)
+		if (room.kind === 'tv') {
+			requireTrue(
+				media.kind === 'jellyfin' && ['movie', 'episode'].includes(media.type),
+			)
+		} else
+			requireTrue(
+				room.kind === 'speaker' &&
+					['nas', 'rss', 'book', 'audio', 'spotify'].includes(media.kind),
+			)
+		const r = permit({
+			player: s.player,
+			room: s.room,
+			kind: room.kind,
+			source: media.kind,
+			action,
+			volume,
+			now: now(),
+		})
+		requireTrue(
+			r?.allowed === true &&
+				integer(r.cap, 100) &&
+				Number.isSafeInteger(r.until) &&
+				r.until > now(),
+		)
+		const o = output.inspect(s.room)
+		requireTrue(
+			(room.kind !== 'tv' || o.bounded === true) &&
+				o.recording === false &&
+				o.safe === true,
+		)
+		if (room.kind === 'tv') {
+			requireTrue(
+				o.awake === true &&
+					o.allowed === true &&
+					o.foreground === true &&
+					(o.owner === s.key
+						? o.page === 'player'
+						: ['watch', 'photos'].includes(o.page)),
+			)
+		} else requireTrue(o.solo === true)
+		requireTrue(
+			o.owner === s.key ||
+				(o.owner === null && o.idle === true && s.fresh === true),
+		)
+		return { r, media, o, kind: room.kind }
+	}
+	function dispatch(s, renew = false, action = 'play', volume) {
+		const { r, media, o, kind } = access(s, action, volume)
+		const t = now()
+		const end = Math.min(
+			r.until,
+			media.end ?? Infinity,
+			s.sleepUntil ?? Infinity,
+		)
+		const deadline = Math.min(t + 4000, end ?? Infinity)
+		const until = allowance.reserve(
+			s.player,
+			s.item,
+			s.key,
+			s.playing,
+			deadline,
+		)
+		requireTrue(integer(until, deadline) && until > t)
+		s.kind = kind
+		s.account = media.kind === 'spotify' ? media.spotify.account : undefined
+		s.cap = r.cap
+		s.end = end
+		s.until = until
+		s.duration = media.duration
+		requireTrue(integer(s.ms, s.duration) && integer(o.volume, 100))
+		s.volume = Math.min(r.cap, s.volume ?? o.volume)
+		if (kind === 'speaker' && s.playing && end - t <= 3000) {
+			s.fadeBase ??= s.volume
+			s.volume = Math.min(s.volume, Math.round((s.fadeBase * (end - t)) / 3000))
+		} else if (s.fadeBase !== undefined) {
+			s.volume = Math.min(s.fadeBase, r.cap)
+			delete s.fadeBase
+		}
+		delete s.fresh
+		s.pending = true
+		save(s)
+		const latest = access({ ...s, fresh: o.owner === null }, action, volume)
+		requireTrue(
+			latest.media.kind === media.kind &&
+				latest.r.cap >= s.volume &&
+				latest.r.until >= until &&
+				latest.o.generation === o.generation &&
+				now() < until,
+		)
+		output.apply(s.room, o.generation, {
+			renew,
+			player: s.player,
+			owner: s.key,
+			item: s.item,
+			ms: s.ms,
+			playing: s.playing,
+			volume: s.volume,
+			until,
+			fadeAt:
+				kind === 'speaker' && end !== null && end <= until ? end - 3000 : null,
+			...(s.account
+				? { spotify: { player: s.player, track: media.spotify.track } }
+				: { path: '/play-on/stream/' + s.ticket }),
+		})
+		const readback = observe(s)
+		requireTrue(integer(readback.volume, r.cap) && readback.until === until)
+		delete s.previous
+		s.pending = false
+		save(s)
+		return view(s)
+	}
+	function view(s) {
+		return {
+			remaining: Math.max(0, s.end - now()),
+			cap: s.cap,
+			room: s.room,
+			item: s.item,
+			ms: s.ms,
+			playing: s.playing,
+			volume: s.volume,
+			index: s.index,
+			queue: s.queue.slice(),
+			repeat: s.repeat,
+			undo: !!s.undo,
+			shuffle: s.shuffle,
+			...(s.shuffle && {
+				original: s.original.map((key) => s.order.indexOf(key)),
+			}),
+			sleep: s.sleepEnd
+				? -1
+				: s.sleepUntil
+					? Math.max(0, s.sleepUntil - now())
+					: 0,
+			revision: s.revision,
+		}
+	}
+	function child(auth) {
+		const p = identify(auth)
+		requireTrue(p?.role === 'player' && id(p.id))
+		return p.id
+	}
+	function parent(auth) {
+		requireTrue(identify(auth)?.role === 'parent')
+	}
+	function byRoom(room) {
+		return parse(sql('SELECT state FROM play_sessions WHERE room=?').get(room))
+	}
+	function active(player, revision) {
+		const s = current(player)
+		requireTrue(
+			!!s &&
+				!s.pending &&
+				!s.closing &&
+				s.until > now() &&
+				(!s.sleepUntil || s.sleepUntil > now()) &&
+				s.revision === revision,
+		)
+		observe(s)
+		return s
+	}
+	function guard(s, action, volume) {
+		try {
+			return dispatch(s, false, action, volume)
+		} catch {
+			const held = current(s.player)
+			if (held?.key === s.key) {
+				try {
+					stop(held)
+				} catch {}
+			}
+			refuse()
+		}
+	}
+	return {
+		lastReturn(auth) {
+			const player = child(auth)
+			const stored = sql('SELECT state FROM play_returns WHERE player=?').get(
+				player,
+			)
+			const row = stored && JSON.parse(stored.state)
+			if (
+				!row ||
+				current(player) ||
+				catalog(player, row.item)?.approved !== true
+			)
+				return null
+			return row
+		},
+		resume(auth, item) {
+			const player = child(auth)
+			requireTrue(catalog(player, item)?.approved === true)
+			return position(player, item)
+		},
+		listening(auth) {
+			parent(auth)
+			const items = []
+			for (const row of sql('SELECT state FROM play_sessions').all()) {
+				const s = parse(row)
+				const room = rooms().find((x) => x.id === s.room)
+				if (!room) continue
+				const entry = {
+					room: s.room,
+					name: room.name,
+					kind: room.kind,
+					revision: s.revision,
+				}
+				try {
+					const observed = observe(s)
+					const item = catalog(s.player, s.item)
+					items.push({
+						...entry,
+						state:
+							s.closing || s.pending
+								? 'unknown'
+								: s.playing
+									? 'playing'
+									: 'paused',
+						title: item?.approved === true ? item.title : undefined,
+						volume: observed.volume,
+						ms: s.ms,
+					})
+				} catch {
+					items.push({ ...entry, state: 'unknown' })
+				}
+			}
+			return { items }
+		},
+		manage(auth, { targets, volume }) {
+			parent(auth)
+			requireTrue(
+				Array.isArray(targets) && targets.length > 0 && targets.length <= 64,
+			)
+			requireTrue(
+				volume === undefined || (targets.length === 1 && integer(volume, 100)),
+			)
+			const matches = targets.map(({ room, revision }) => {
+				requireTrue(typeof room === 'string' && room.trim().length > 0)
+				const choices = rooms().filter((x) =>
+					[x.id, x.name, ...(x.aliases ?? [])].some(
+						(n) => n.toLowerCase() === room.trim().toLowerCase(),
+					),
+				)
+				requireTrue(choices.length === 1)
+				const s = byRoom(choices[0].id)
+				requireTrue(!!s && revision === s.revision)
+				return s
+			})
+			requireTrue(new Set(matches.map((s) => s.key)).size === matches.length)
+			return {
+				results: matches.map((s) => {
+					try {
+						if (volume === undefined) {
+							const owned = stop(s)?.owned
+							return { room: s.room, state: owned ? 'stopped' : 'released' }
+						}
+						active(s.player, s.revision)
+						const observed = observe(s)
+						requireTrue(volume <= observed.volume)
+						s.volume = volume
+						s.revision = randomUUID()
+						const updated = guard(s)
+						return { room: s.room, state: 'changed', volume: updated.volume }
+					} catch {
+						return { room: s.room, state: 'unknown' }
+					}
+				}),
+			}
+		},
+		destinations(auth, item) {
+			const player = child(auth)
+			return rooms()
+				.filter(({ id: room }) => {
+					try {
+						access({
+							room,
+							item,
+							player,
+							fresh: true,
+							key: current(player)?.key ?? '',
+						})
+						return true
+					} catch {
+						return false
+					}
+				})
+				.map(({ id, name, kind }) => ({ id, name, kind }))
+		},
+		start(
+			auth,
+			{
+				room,
+				queue,
+				index = 0,
+				ms,
+				playing = true,
+				repeat = 'off',
+				shuffle: mixed = false,
+				original,
+				sleep = 0,
+			},
+		) {
+			const player = child(auth)
+			requireTrue(
+				!current(player) &&
+					!byRoom(room) &&
+					id(room) &&
+					Array.isArray(queue) &&
+					queue.length <= 200 &&
+					queue.every(id) &&
+					['off', 'one', 'queue'].includes(repeat) &&
+					typeof mixed === 'boolean' &&
+					(sleep === -1 || integer(sleep, 10800000)) &&
+					(original === undefined ||
+						(mixed &&
+							Array.isArray(original) &&
+							original.length === queue.length &&
+							new Set(original).size === queue.length &&
+							original.every((i) => integer(i, queue.length - 1)))) &&
+					integer(index, queue.length - 1) &&
+					typeof playing === 'boolean',
+			)
+			const item = queue[index]
+			const session = initialize({
+				repeat,
+				sleepEnd: sleep === -1,
+				sleepUntil: sleep > 0 ? now() + sleep : null,
+				player,
+				room,
+				queue,
+				index,
+				item,
+				ms: ms ?? position(player, item),
+				playing,
+				key: randomUUID(),
+				ticket: randomUUID(),
+				fresh: true,
+				revision: randomUUID(),
+			})
+			if (original) {
+				session.original = original.slice()
+				session.shuffle = true
+			} else shuffle(session, mixed)
+			return guard(session)
+		},
+		status(auth) {
+			const player = child(auth),
+				s = current(player)
+			if (!s) return null
+			const fresh = active(player, s.revision)
+			const { r } = access(fresh)
+			fresh.end = Math.min(r.until, fresh.sleepUntil ?? Infinity)
+			fresh.cap = r.cap
+			return view(fresh)
+		},
+		command(auth, revision, action, value) {
+			const player = child(auth)
+			refresh?.(player)
+			const s = active(player, revision)
+			const { media, r } = access(s, action, value)
+			if (action === 'stop' || action === 'tablet') {
+				const { owned, ...result } = stop(s)
+				requireTrue(owned)
+				sql('DELETE FROM play_returns WHERE player=?').run(player)
+				return result
+			}
+			if (['repeat', 'shuffle', 'sleep', 'edit', 'undo'].includes(action)) {
+				if (action === 'edit') {
+					requireTrue(editUpcoming(s, value))
+				} else if (action === 'undo') {
+					requireTrue(!!s.undo)
+					for (const item of new Set(s.undo.queue)) access({ ...s, item })
+					Object.assign(s, s.undo)
+					delete s.undo
+				} else if (action === 'repeat') {
+					requireTrue(integer(value, 2))
+					s.repeat = ['off', 'queue', 'one'][value]
+				} else if (action === 'shuffle') {
+					requireTrue(integer(value, 1))
+					shuffle(s, value === 1)
+					delete s.undo
+				} else {
+					requireTrue(value === -1 || integer(value, 180))
+					s.sleepEnd = value === -1
+					s.sleepUntil = value > 0 ? now() + value * 60000 : null
+				}
+				const { r } = access(s, action)
+				s.end = Math.min(r.until, s.sleepUntil ?? Infinity)
+				s.revision = randomUUID()
+				save(s)
+				return view(s)
+			}
+			if (media.kind === 'jellyfin')
+				requireTrue(
+					['play', 'pause', 'seek', 'next', 'previous', 'select'].includes(
+						action,
+					),
+				)
+			switch (action) {
+				case 'play':
+				case 'pause':
+					s.playing = action === 'play'
+					break
+				case 'seek':
+					requireTrue(integer(value, s.duration))
+					s.ms = value
+					break
+				case 'chapter':
+					requireTrue(integer(value, (media.chapters?.length ?? 0) - 1))
+					s.ms = media.chapters[value]
+					break
+				case 'volume':
+					requireTrue(integer(value, r.cap))
+					s.volume = value
+					break
+				case 'next':
+				case 'previous':
+				case 'select': {
+					requireTrue(transition(s, action, value, position))
+					s.ticket = randomUUID()
+					access(s)
+					break
+				}
+				default:
+					refuse()
+			}
+			s.revision = randomUUID()
+			return guard(s, action, value)
+		},
+		// Bind peer via the adapter, never a request header. Reauthorize each
+		// bounded read including on an already-open range request.
+		info(room, ticket) {
+			const s = byRoom(room)
+			requireTrue(
+				!!s &&
+					s.ticket === ticket &&
+					!s.closing &&
+					s.until > now() &&
+					s.playing,
+			)
+			const { media, o } = access(s)
+			requireTrue(
+				o.owner === s.key &&
+					o.item === s.item &&
+					media.kind !== 'spotify' &&
+					integer(media.size, Number.MAX_SAFE_INTEGER) &&
+					media.size > 0,
+			)
+			requireTrue(
+				[
+					'audio/mpeg',
+					'audio/mp4',
+					'audio/aac',
+					'audio/flac',
+					'audio/ogg',
+					'video/mp4',
+					'video/webm',
+				].includes(media.typeMime),
+			)
+			return { size: media.size, type: media.typeMime }
+		},
+		read(room, ticket, offset, length) {
+			const s = byRoom(room)
+			requireTrue(
+				!!s &&
+					s.ticket === ticket &&
+					!s.closing &&
+					s.until > now() &&
+					s.playing,
+			)
+			const { media, o } = access(s)
+			requireTrue(
+				o.owner === s.key &&
+					o.item === s.item &&
+					media.kind !== 'spotify' &&
+					integer(offset, media.size - 1) &&
+					integer(length, 65536) &&
+					length > 0,
+			)
+			return media.read(offset, Math.min(length, media.size - offset))
+		},
+		tick() {
+			for (const row of sql('SELECT state FROM play_sessions').all()) {
+				const s = parse(row)
+				try {
+					if (
+						s.pending ||
+						s.closing ||
+						s.until <= now() ||
+						(s.sleepUntil && s.sleepUntil <= now())
+					) {
+						try {
+							stop(s)
+						} catch {}
+						continue
+					}
+					const o = observe(s)
+					if (o.ended) {
+						refresh?.(s.player)
+						access(s)
+						if (!transition(s, 'ended', undefined, position)) {
+							try {
+								stop(s)
+							} catch {}
+							continue
+						}
+						access(s)
+						s.ticket = randomUUID()
+						s.revision = randomUUID()
+						s.playing = true
+					}
+					dispatch(s, !o.ended)
+				} catch {
+					try {
+						stop(current(s.player))
+					} catch {}
+				}
+			}
+		},
+	}
+}

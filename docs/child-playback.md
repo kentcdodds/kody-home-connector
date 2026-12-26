@@ -1,0 +1,57 @@
+# Child playback pilot
+
+Keep this draft disabled. There is no room or policy default. No MCP tool, new
+OAuth scope or access to general integration commands is involved. The approved
+pilot is for supervised MediaRSS audio. Spotify and TV adapters remain
+disconnected.
+
+## Isolation and authentication
+
+The normal connector starts first. Only CHILD_PLAYBACK=1 loads the process host.
+The child receives a private directory path under the existing data volume, an
+IPC channel, no inherited credentials and no integration handles. It runs under
+the container UID, so process isolation addresses crashes and resource pressure.
+It is not an OS security sandbox. The separate SQLite file in child-playback has
+a single writer. Do not run competing replicas or store saved announcements
+here. On crash the host rejects pending requests and restarts with backoff. The
+new process reconciles persisted sessions by observation before accepting new
+starts. It has no previous authority to continue playback.
+
+The only bridge is POST /private/child-playback over HTTPS. No query, action
+body, cookie or bearer credentials. The header x-playback-ticket carries a
+single-use random reference. Redeem it once with the fixed issuer over HTTPS,
+never following redirects. The issuer atomically deletes the proof and supplies
+the complete approved action. A Home ticket can list, stop or lower the volume
+of owned sessions. A DoddsOS ticket has an enrolled player identity and a scoped
+rule snapshot. Re-read the private catalog and current Home rules at each
+transition and periodically using a short-lived decision and a private
+queue-bound renewal handle. Never expose the handle, URL, body, title or ticket
+in logs. Never resubmit a write on timeout.
+
+## Before a supervised test
+
+Review the peer origins and verify ticket redemption in the hosted environment.
+Keep the feature off until the controller and supervisor are both installed. In
+the private child-playback directory the operator supplies receivers.json with
+listen.host (NAS LAN IPv4), listen.port (dedicated LAN port), and rooms. Each
+speaker needs kind speaker, a reviewed Home target id, name, pinned LAN host,
+udn and household. These are technical pins only. Home alone decides access. No
+discovery or auto-enrollment. Never tunnel the stream listener. Limit ingress to
+the pinned receivers. Use an empty, ungrouped, idle speaker. Office stays
+unavailable while the recording sensor is unbound.
+
+A speaker gets one random path served to its pinned socket address only during
+an active lease. The reader requests exact ranges from the approved MediaRSS
+origin and checks scope between chunks. Hosted control and this reader require
+internet. A failed renewal closes delivery and attempts an observed stop. A
+disconnected speaker can overrun until reachable. Sonos cannot make a topology
+check and write atomic. An adult changing a group can briefly spread buffered
+audio. A new owner is left alone. Daily-budget items remain on the tablet until
+offline counters can safely share reservations. Do not use this draft as a
+production time ledger.
+
+Run the Node playback tests and permission contract via npm test. When updating
+Home, compare the portable evaluator in playback/house-policy.ts with Home
+src/permissions.ts and run node playback/permission-contract.mjs against both.
+Use synthetic fixtures only. The standalone lab is a local test fixture with
+fake identities and no production import.
