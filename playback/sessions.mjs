@@ -287,7 +287,10 @@ export function playback(
 		)
 		if (output.manualOnly && !mayPlay && intent !== 'pause')
 			s.playing = o.playing
-		if (output.manualOnly && ['volume', 'renew', 'pause'].includes(intent))
+		if (
+			output.manualOnly &&
+			['volume', 'renew', 'pause', 'cancelSleep'].includes(intent)
+		)
 			s.ms = o.ms
 		const t = now()
 		const end = Math.min(
@@ -320,6 +323,15 @@ export function playback(
 		}
 		const fading =
 			kind === 'speaker' && !s.manualLevel && s.playing && end - t <= 3000
+		if (
+			intent === 'cancelSleep' &&
+			!fading &&
+			s.fadeBase !== undefined &&
+			s.writtenVolume === o.volume &&
+			!s.manualLevel &&
+			end - t > 3000
+		)
+			s.volume = Math.min(s.fadeBase, r.cap)
 		if (fading) {
 			s.fadeBase ??= s.volume
 			s.volume = Math.min(s.volume, Math.round((s.fadeBase * (end - t)) / 3000))
@@ -363,6 +375,7 @@ export function playback(
 				? { spotify: { player: s.player, track: media.spotify.track } }
 				: { path: '/play-on/stream/' + s.ticket }),
 		})
+		const requestedMs = s.ms
 		const readback = observe(s)
 		requireTrue(!readback.previous)
 		if (intent === 'pause') {
@@ -380,23 +393,33 @@ export function playback(
 				stop(s)
 				return view(s)
 			}
+			const at = elapsed()
+			const reposition = ['seek', 'chapter'].includes(intent) || !!s.previous
 			if (
 				!readback.playing ||
-				s.previous ||
-				['start', 'seek', 'chapter'].includes(intent) ||
-				s.progressAt === undefined ||
-				s.ms > s.progressMs
+				intent === 'start' ||
+				reposition ||
+				s.progressAt === undefined
 			) {
-				s.progressAt = elapsed()
-			} else if (elapsed() - s.progressAt >= 15000) {
-				s.pending = false
-				s.endReason = 'stalled'
-				stop(s)
-				return view(s)
+				// A delayed read can still report the old chapter. Anchor a
+				// reposition to its target, not the first transport response.
+				s.progressMs = reposition ? requestedMs : s.ms
+				s.progressAt = at
+			} else {
+				const advance = s.ms - s.progressMs
+				const age = at - s.progressAt
+				// Require two seconds of net progress, allowing for Sonos'
+				// whole-second readings but ignoring stale pre-seek samples.
+				if (advance >= 2000 && advance <= age + 1500) {
+					s.progressMs = s.ms
+					s.progressAt = at
+				} else if (age >= 15000) {
+					s.pending = false
+					s.endReason = 'stalled'
+					stop(s)
+					return view(s)
+				}
 			}
-			// A delayed seek can return the old position once. Compare consecutive
-			// samples so forward motion after a backward jump still counts.
-			s.progressMs = s.ms
 		}
 		requireTrue(
 			integer(readback.volume, s.manualLevel ? 100 : r.cap) &&
@@ -727,8 +750,18 @@ export function playback(
 					delete s.undo
 				} else {
 					requireTrue(value === -1 || integer(value, 180))
+					const cancelFade =
+						value === 0 &&
+						s.sleepUntil &&
+						s.sleepUntil === s.end &&
+						s.fadeBase !== undefined &&
+						s.writtenVolume === s.volume
 					s.sleepEnd = value === -1
 					s.sleepUntil = value > 0 ? now() + value * 60000 : null
+					if (cancelFade) {
+						bump(s)
+						return guard(s, 'cancelSleep')
+					}
 				}
 				const { r } = access(s, action)
 				s.end = Math.min(r.until, s.sleepUntil ?? Infinity)

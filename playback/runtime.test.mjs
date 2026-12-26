@@ -349,6 +349,32 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 		},
 	)
 	await t.test(
+		'sleep cancellation restores just the level without seeking or resuming',
+		async () => {
+			mode = 'PAUSED_PLAYBACK'
+			uri = 'child'
+			volume = 0
+			const before = writes
+			const generation = (await driver.inspect()).generation
+			const cancel = () =>
+				driver.apply(generation, uri, {
+					intent: 'cancelSleep',
+					uri,
+					ms: 4000,
+					volume: 8,
+					playing: false,
+					until: Date.now() + 3000,
+				})
+			await cancel()
+			assert.equal(volume, 8)
+			assert.equal(writes, before + 1)
+			volume = 5
+			await assert.rejects(cancel())
+			assert.equal(volume, 5)
+			assert.equal(writes, before + 1)
+		},
+	)
+	await t.test(
 		'only explicit play intent can resume a paused receiver',
 		async () => {
 			mode = 'PAUSED_PLAYBACK'
@@ -1155,3 +1181,59 @@ for (const action of ['seek', 'chapter', 'pause'])
 			}
 		},
 	)
+
+test('alternating second readings do not count as net playback progress', (t) => {
+	let at = Date.now()
+	t.mock.method(Date, 'now', () => at)
+	t.mock.method(process.hrtime, 'bigint', () => BigInt(at) * 1000000n)
+	const x = lab(t)
+	let { revision } = x.start().active
+	for (let i = 1; i <= 15; i++) {
+		at += 1000
+		x.items[0].until = at + 8000
+		x.live.ms = 12000 + (i % 2) * 1000
+		if (i % 2 === 0)
+			revision = x.playerRun({ action: 'volume', revision, value: 8 }).active
+				.revision
+		else x.host.tick()
+		assert.equal(x.live.playing, i < 15)
+	}
+	assert.equal(
+		x.playerRun({ action: 'status', item: 'book' }).returned.endReason,
+		'stalled',
+	)
+})
+
+for (const change of ['none', 'manual', 'deadline', 'partial'])
+	test('explicit sleep cancellation respects ' + change, (t) => {
+		let at = Date.now()
+		t.mock.method(Date, 'now', () => at)
+		t.mock.method(process.hrtime, 'bigint', () => BigInt(at) * 1000000n)
+		const x = lab(t)
+		x.live.volume = 8
+		x.faults.pending = true
+		const { revision } = x.playerRun({
+			action: 'start',
+			destination: 'den',
+			queue: ['book'],
+			playing: true,
+			sleep: 3100,
+		}).active
+		at += change === 'partial' ? 1600 : 3000
+		x.host.tick()
+		assert.equal(x.live.volume, change === 'partial' ? 4 : 0)
+		if (change === 'manual') x.live.volume = 5
+		if (change === 'deadline') x.assignment.policy.rules[0].expiresAt = at + 100
+		const result = x.playerRun({ action: 'sleep', value: 0, revision })
+		assert.equal(result.active.sleep, 0)
+		assert.equal(
+			x.live.volume,
+			change === 'manual' ? 5 : change === 'deadline' ? 0 : 8,
+		)
+		assert.equal(x.live.playing, true)
+		x.host.tick()
+		assert.equal(
+			x.live.volume,
+			change === 'manual' ? 5 : change === 'deadline' ? 0 : 8,
+		)
+	})

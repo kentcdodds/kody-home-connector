@@ -81,10 +81,12 @@ last level we wrote. This applies to failed setup, interrupted transitions,
 expiry and ordinary endings. A physical adjustment cancels both fade and
 restoration, including when the adult raises the level above the child cap. Only
 an explicit volume command, the initial cap, the final fade and verified
-restoration can write a level. Ordinary renewal and transport never reapply an
-earlier level. Keep the previous URI until the new one is observed. The separate
-Sonos status change keeps private media references out of player and group
-reports.
+restoration can write a level. Explicitly cancelling a fading sleep timer
+restores its pre-fade level under the current cap only while our written level
+is unchanged and no other cutoff is imminent. This cannot seek or resume.
+Ordinary renewal and transport never reapply an earlier level. Keep the previous
+URI until the new one is observed. The separate Sonos status change keeps
+private media references out of player and group reports.
 
 Emergency Stop fences the session in memory before attempting storage. A failed
 progress, receipt or session write cannot veto the physical Stop. A one-use,
@@ -145,9 +147,11 @@ Require readback of the requested start position. A physical Stop that leaves
 the same stopped state, URI and position is indistinguishable from setup. A lost
 Pause or an acknowledgement without paused or stopped readback fences delivery
 and terminates our own session. After 15 seconds without position progress while
-playing, end the session and report a stall to the tablet. Compare consecutive
-positions after repositioning because the first readback may still reflect the
-old position. Stationary observations never grant additional prefetch credit.
+playing, end the session and report a stall to the tablet. Require two seconds
+of net movement within 15 seconds. Anchor each seek or chapter change to its
+requested position because the first readback can still reflect the old
+position. Alternating adjacent seconds cannot renew progress. Stationary
+observations never grant additional prefetch credit.
 
 Before enabling, independently review this revision. In a separately approved
 test measure startup, seek and pause/resume on the actual speaker, verify that

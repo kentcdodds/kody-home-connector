@@ -262,6 +262,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 		// Transport and ordinary renewal have no volume write authority.
 		const adjust =
 			cmd.intent === 'volume' ||
+			cmd.intent === 'cancelSleep' ||
 			((cmd.intent === 'start' || cmd.fading === true) &&
 				cmd.volume < before.volume)
 		if (adjust && before.volume !== cmd.volume) {
@@ -272,7 +273,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 			const after = await check()
 			if (!cmd.playing && after.playing) await write('Pause', '')
 			if (
-				!['volume', 'pause', 'play'].includes(cmd.intent) &&
+				!['volume', 'pause', 'play', 'cancelSleep'].includes(cmd.intent) &&
 				Math.abs(after.ms - cmd.ms) >= 1000
 			) {
 				const clock = [
