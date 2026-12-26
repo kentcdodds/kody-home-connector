@@ -1,9 +1,9 @@
+import { SaxesParser } from 'saxes'
 import {
 	buildSonosSpotifyUri,
 	getSpotifyServiceInfoFromAccounts,
 } from './spotify.ts'
 import {
-	decodeXmlEntities,
 	stripSonosUuidPrefix,
 	childTransportOnce,
 	readSpeakerHousehold,
@@ -39,32 +39,56 @@ const refused =
 // Never return raw XML, user IDs, nicknames, keys or tokens. Opaque or
 // absent UN values are not evidence of identity. Do not use NN as a login.
 function entries(xml: string, userId: string) {
-	const accounts = []
-	for (const match of xml.matchAll(
-		/<Account\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Account>)/g,
-	)) {
-		const attrs = match[1] ?? ''
-		const type = attrs.match(/\sType="(\d+)"/)?.[1]
-		const serialNum = attrs.match(/\sSerialNum="(\d+)"/)?.[1]
-		if (!type) throw Error(unavailable)
-		if (!getSpotifyServiceInfoFromAccounts([{ type, serialNum: '1' }])) continue
-		if (/\sDeleted="1"/.test(attrs)) continue
-		if (!serialNum || !/\sDeleted="0"/.test(attrs)) throw Error(unavailable)
-		const names = [...(match[2] ?? '').matchAll(/<UN>([^<]*)<\/UN>/g)]
-		if (
-			names.length !== 1 ||
-			!names[0][1] ||
-			(match[2]?.match(/<UN\b/g) ?? []).length !== 1
-		)
-			throw Error(unavailable)
-		accounts.push({
-			type,
-			serialNum,
-			matched:
-				!!userId &&
-				names.length === 1 &&
-				decodeXmlEntities(names[0][1]) === userId,
-		})
+	const accounts: { type: string; serialNum: string; matched: boolean }[] = []
+	const xmlReader = new SaxesParser({ xmlns: false })
+	let depth = 0
+	let row: { type: string; serialNum: string; name?: string } | undefined
+	let reading = false
+	const reject = (): never => {
+		throw Error(unavailable)
+	}
+	xmlReader.on('doctype', reject)
+	xmlReader.on('opentag', ({ name, attributes }) => {
+		depth++
+		if (depth === 1 && name !== 'Accounts') reject()
+		if (reading || (name === 'Account' && depth !== 2)) reject()
+		if (depth === 2) {
+			const { Type: type, SerialNum: serialNum, Deleted: deleted } = attributes
+			if (name !== 'Account' || !/^\d+$/.test(type)) reject()
+			if (
+				!getSpotifyServiceInfoFromAccounts([{ type, serialNum: '1' }]) ||
+				deleted === '1'
+			)
+				return
+			if (deleted !== '0' || !/^\d+$/.test(serialNum)) reject()
+			row = { type, serialNum }
+		} else if (row && name === 'UN') {
+			if (depth !== 3 || row.name !== undefined) reject()
+			row.name = ''
+			reading = true
+		}
+	})
+	xmlReader.on('text', (text) => {
+		if (reading && row) row.name += text
+	})
+	xmlReader.on('cdata', reject)
+	xmlReader.on('closetag', () => {
+		reading = false
+		if (depth === 2 && row) {
+			if (!row.name) reject()
+			accounts.push({
+				type: row.type,
+				serialNum: row.serialNum,
+				matched: row.name === userId,
+			})
+			row = undefined
+		}
+		depth--
+	})
+	try {
+		xmlReader.write(xml).close()
+	} catch {
+		reject()
 	}
 	return accounts
 }

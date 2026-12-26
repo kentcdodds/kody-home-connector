@@ -90,6 +90,7 @@ test('counts only, selects the bound serial, one track in normal mode, seeks bef
 	expect(writes[4]).toContain('<u:Play ')
 })
 test.each([
+	row('18', 'exact') + row('19', 'exact').replace('</Account>', ''),
 	row('18', 'different'),
 	row('17', 'exact'),
 	row('18', 'exact', '1'),
@@ -97,7 +98,10 @@ test.each([
 	row('18', 'exact') + row('19', 'exact').replace(' Deleted="0"', ''),
 	row('18', 'exact') + row('19', 'exact').replace('<UN>exact</UN>', '<UN/>'),
 	row('18', 'exact') + row('19', 'exact'),
-	row('18', 'exact') + row('18', 'different'),
+	row('18', 'exact') +
+		row('18', 'exact') +
+		row('19', 'exact').replace('</Account>', ''),
+	row('18', 'different'),
 ])('refuses missing, stale, deleted or ambiguous identity', async (xml) => {
 	const { play, writes } = fixture(xml)
 	await expect(play()).rejects.toThrow('Link this player')
@@ -122,7 +126,13 @@ test('does not retry a rejected write or use another account', async () => {
 	await expect(play()).rejects.toThrow('Could not confirm')
 	expect(writes).toHaveLength(1)
 })
-test('stale grant, group, adult takeover or recording interrupts the sequence before play', async () => {
+test('a revoked grant prevents the third write', async () => {
+	const { host, play, writes } = fixture()
+	host.authorize = async () => ({ ...grant, privatePool: writes.length < 2 })
+	await expect(play()).rejects.toThrow()
+	expect(writes).toHaveLength(2)
+})
+test('group, adult takeover or recording interrupts the sequence before play', async () => {
 	for (const unsafe of [
 		{ solo: false },
 		{ ownedOrIdle: false },
