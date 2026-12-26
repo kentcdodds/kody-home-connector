@@ -45,14 +45,17 @@ function entries(xml: string, userId: string) {
 		const attrs = match[1] ?? ''
 		const type = attrs.match(/\sType="(\d+)"/)?.[1]
 		const serialNum = attrs.match(/\sSerialNum="(\d+)"/)?.[1]
-		if (
-			!type ||
-			!serialNum ||
-			!/\sDeleted="0"/.test(attrs) ||
-			!getSpotifyServiceInfoFromAccounts([{ type, serialNum }])
-		)
-			continue
+		if (!type) throw Error(unavailable)
+		if (!getSpotifyServiceInfoFromAccounts([{ type, serialNum: '1' }])) continue
+		if (/\sDeleted="1"/.test(attrs)) continue
+		if (!serialNum || !/\sDeleted="0"/.test(attrs)) throw Error(unavailable)
 		const names = [...(match[2] ?? '').matchAll(/<UN>([^<]*)<\/UN>/g)]
+		if (
+			names.length !== 1 ||
+			!names[0][1] ||
+			(match[2]?.match(/<UN\b/g) ?? []).length !== 1
+		)
+			throw Error(unavailable)
 		accounts.push({
 			type,
 			serialNum,
@@ -64,24 +67,44 @@ function entries(xml: string, userId: string) {
 	}
 	return accounts
 }
-async function inventory(host: string, userId: string) {
+async function inventory(speaker: SonosPersistedPlayer, userId: string) {
+	const { host, udn, householdId } = speaker
+	if (!host || !udn || !householdId) throw Error(unavailable)
+	let xml: string
 	try {
+		const device = await fetch(
+			`http://${host}:1400/xml/device_description.xml`,
+			{
+				redirect: 'error',
+				signal: AbortSignal.timeout(4000),
+			},
+		)
+		if (!device.ok) throw Error()
+		const description = await device.text()
+		const live = description.match(/<UDN>([^<]+)<\/UDN>/)?.[1]
+		const household =
+			device.headers.get('x-rincon-household') ??
+			description.match(/<(householdId|HouseholdControlID)>([^<]+)<\/\1>/)?.[2]
+		if (live !== udn || household !== householdId) throw Error()
 		const res = await fetch(`http://${host}:1400/status/accounts`, {
 			redirect: 'error',
 			signal: AbortSignal.timeout(4000),
 		})
 		if (!res.ok) throw Error()
-		const xml = await res.text()
+		xml = await res.text()
 		if (!xml.includes('</Accounts>')) throw Error()
-		return entries(xml, userId)
 	} catch {
 		throw new Error('Cannot verify Sonos accounts right now.')
 	}
+	return entries(xml, userId)
 }
 
 // For a read-only operator check. A match does not authorize playback.
-export async function checkPlayerSpotify(host: string, verifiedUserId: string) {
-	const rows = await inventory(host, verifiedUserId)
+export async function checkPlayerSpotify(
+	speaker: SonosPersistedPlayer,
+	verifiedUserId: string,
+) {
+	const rows = await inventory(speaker, verifiedUserId)
 	return { linked: rows.length, matches: rows.filter((r) => r.matched).length }
 }
 
@@ -95,7 +118,7 @@ export async function bindPlayerSpotify(
 	const { player, accountId, userId } = identity
 	const household = speaker.householdId
 	if (!household || !player || !accountId || !userId) throw Error(unavailable)
-	const rows = await inventory(speaker.host, userId)
+	const rows = await inventory(speaker, userId)
 	const found = rows.filter((r) => r.matched)
 	if (found.length !== 1) throw Error(unavailable)
 	const { type: serviceType, serialNum: serial } = found[0]
@@ -182,7 +205,7 @@ export async function playPlayerSpotify(
 			throw Error(denied)
 		if (auth.accountAvailable !== true)
 			throw Error('This Spotify account is playing somewhere else.')
-		const rows = await inventory(speaker.host, current.userId)
+		const rows = await inventory(speaker, current.userId)
 		const matches = rows.filter((r) => r.matched)
 		const exact = matches[0]
 		if (

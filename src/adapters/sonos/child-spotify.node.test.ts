@@ -37,10 +37,13 @@ function row(serial: string, user: string, deleted = '0') {
 function fixture(
 	xml = row('17', 'different') + row('18', 'exact'),
 	fail = false,
+	description = '<UDN>uuid:TEST</UDN><householdId>test</householdId>',
 ) {
 	const writes: string[] = []
 	vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
 		expect(init.redirect).toBe('error')
+		if (url.endsWith('/xml/device_description.xml'))
+			return new Response(description)
 		if (url.endsWith('/status/accounts'))
 			return new Response('<Accounts>' + xml + '</Accounts>')
 		writes.push(String(init.body))
@@ -69,7 +72,7 @@ function fixture(
 afterEach(() => vi.unstubAllGlobals())
 test('counts only, selects the bound serial, one track in normal mode, seeks before play', async () => {
 	const { play, writes } = fixture()
-	expect(await checkPlayerSpotify(speaker.host, 'exact')).toEqual({
+	expect(await checkPlayerSpotify(speaker, 'exact')).toEqual({
 		linked: 2,
 		matches: 1,
 	})
@@ -86,6 +89,8 @@ test.each([
 	row('17', 'exact'),
 	row('18', 'exact', '1'),
 	row('18', ''),
+	row('18', 'exact') + row('19', 'exact').replace(' Deleted="0"', ''),
+	row('18', 'exact') + row('19', 'exact').replace('<UN>exact</UN>', '<UN/>'),
 	row('18', 'exact') + row('19', 'exact'),
 	row('18', 'exact') + row('18', 'different'),
 ])('refuses missing, stale, deleted or ambiguous identity', async (xml) => {
@@ -139,4 +144,19 @@ test('enrollment saves only one exact household account match and cannot use a n
 		'Link this player',
 	)
 	expect(save).toHaveBeenCalledTimes(1)
+})
+
+test('a reused address cannot bind or play on another speaker or household', async () => {
+	for (const live of [
+		'<UDN>uuid:TEST</UDN><householdId>other</householdId>',
+		'<UDN>uuid:OTHER</UDN><householdId>test</householdId>',
+		'',
+	]) {
+		const { play, writes } = fixture(undefined, false, live)
+		const save = vi.fn(async () => {})
+		await expect(bindPlayerSpotify(speaker, profile, save)).rejects.toThrow()
+		await expect(play()).rejects.toThrow()
+		expect(save).not.toHaveBeenCalled()
+		expect(writes).toEqual([])
+	}
 })
