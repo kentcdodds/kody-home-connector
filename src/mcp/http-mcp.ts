@@ -37,13 +37,14 @@ export function createHomeMcpHttpHandler(input: {
 							: {}),
 						...(tool.annotations ? { annotations: tool.annotations } : {}),
 					},
-					async (args) =>
+					async (args, ctx) =>
 						input.toolRegistry.call(
 							tool.name,
 							(args ?? {}) as Record<string, unknown>,
 							{
 								transport: 'http',
 								source: 'mcp-http',
+								clientId: ctx.http?.authInfo?.clientId,
 							},
 						),
 				)
@@ -51,8 +52,8 @@ export function createHomeMcpHttpHandler(input: {
 			return server
 		},
 		{
-			onerror: (error) => {
-				console.warn('home-mcp-http-error', error)
+			onerror: () => {
+				console.warn('home-mcp-http-error')
 			},
 		},
 	)

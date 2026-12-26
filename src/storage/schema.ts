@@ -460,3 +460,14 @@ export const oauthTokens = table({
 	},
 	primaryKey: ['token_hash'],
 })
+
+export const sonosLibraries = table({
+	name: 'sonos_libraries',
+	columns: { connector_id: c.text(), manifest: c.text() },
+	primaryKey: ['connector_id'],
+})
+export const sonosRecordings = table({
+	name: 'sonos_recordings',
+	columns: { connector_id: c.text(), id: c.text(), audio: c.text() },
+	primaryKey: ['connector_id', 'id'],
+})

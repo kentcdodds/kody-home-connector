@@ -127,45 +127,46 @@ async function main() {
 		connector.phone,
 	)
 
-	const server = http.createServer(
-		createRequestListener(
-			async (request) => {
-				try {
-					const oauthResponse = await oauth.handle(request)
-					if (oauthResponse) return oauthResponse
+	const handler = createRequestListener(
+		async (request) => {
+			try {
+				const oauthResponse = await oauth.handle(request)
+				if (oauthResponse) return oauthResponse
 
-					const url = new URL(request.url)
-					if (url.pathname === connector.config.mcpPath) {
-						const auth = await oauth.authenticateMcp(request)
-						if (auth instanceof Response) return auth
-						return serveHomeMcpRequest({
-							request,
-							handler: mcpHttp,
-							authInfo: auth,
-						})
-					}
-
-					return await router.fetch(request)
-				} catch (error) {
-					captureHomeConnectorException(error, {
-						tags: {
-							area: 'http',
-						},
-						contexts: {
-							request: {
-								method: request.method,
-								url: request.url,
-							},
-						},
+				const url = new URL(request.url)
+				if (url.pathname === connector.config.mcpPath) {
+					const auth = await oauth.authenticateMcp(request)
+					if (auth instanceof Response) return auth
+					return serveHomeMcpRequest({
+						request,
+						handler: mcpHttp,
+						authInfo: auth,
 					})
-					throw error
 				}
-			},
-			{
-				host: `localhost:${connector.config.port}`,
-			},
-		),
+
+				return await router.fetch(request)
+			} catch (error) {
+				captureHomeConnectorException(error, {
+					tags: {
+						area: 'http',
+					},
+					contexts: {
+						request: {
+							method: request.method,
+							url: request.url,
+						},
+					},
+				})
+				throw error
+			}
+		},
+		{
+			host: `localhost:${connector.config.port}`,
+		},
 	)
+	const server = http.createServer((req, res) => {
+		if (!connector.sonos.announcements.serve(req, res)) return handler(req, res)
+	})
 
 	server.listen(connector.config.port, () => {
 		connector.logger.info(

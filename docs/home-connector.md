@@ -1291,3 +1291,31 @@ a dedicated app-only reporter token with the returned base64 SPKI key using
 RSA-OAEP SHA256, and submit the base64 ciphertext as sealed. A successful
 no-change report is required before replacing the encrypted local setting.
 Rotate before the Kody token expires.
+
+### Saved Sonos announcements
+
+The authenticated `sonos_announcements` tool takes one sensitive JSON payload.
+Only the authenticated Kody client
+(`https://kody.codes/oauth/client-metadata.json`) can call it over MCP HTTP.
+Verify that client ID before rollout. Restrict the tool grant to the parent Home
+service. Other clients and stdio are denied. The connector trusts that service
+to enforce adult access, room pins, the Office guard, and the one-use request.
+Use HTTPS to the MCP endpoint. Keep the private SQLite volume and its existing
+data key together across upgrades. Encrypted recordings cannot be recovered
+without that key.
+
+`list` returns a revision and up to 15 entries. Stage canonical mono 16 kHz
+signed PCM16 WAV (100 ms through 30 seconds) as ordered base64 `part` values of
+up to 192,000 characters with a fresh upload UUID. Uploads expire in 90 seconds.
+`save` names the upload or updates an existing entry. Mutations including
+`order`, `delete` and `undo` check the library revision. Undo is available for
+the latest delete for 15 seconds or until another edit. `play` uses a new play
+UUID and a verified player and returns a clip receipt. Never retry playback.
+Stop uses the existing per-player cancellation tool.
+
+Audio is fetched on the connector's existing LAN port. No proxy forwarding
+headers are trusted. Each private URL lasts 60 seconds and only serves GET/HEAD
+from its designated speaker. The speaker leg uses local HTTP. Keep this on a
+trusted LAN. Deleting an item does not interrupt an existing stream. Restart
+clears pending uploads, undo and stream URLs. Never log payloads, results or
+private URLs.
