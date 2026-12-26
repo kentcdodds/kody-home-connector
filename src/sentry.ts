@@ -1,3 +1,4 @@
+import { minimizeDiagnostics } from './telemetry.ts'
 import * as Sentry from '@sentry/node'
 
 type EnvRecord = Record<string, string | undefined>
@@ -152,12 +153,17 @@ export function buildHomeConnectorSentryOptions(env: EnvRecord = process.env) {
 	}
 }
 
-export function initializeHomeConnectorSentry(env: EnvRecord = process.env) {
+export function initializeHomeConnectorSentry(
+	env: EnvRecord = process.env,
+	transport?: Sentry.NodeOptions['transport'],
+) {
 	if (hasInitializedHomeConnectorSentry || Sentry.isEnabled()) {
 		return
 	}
 
-	const options = buildHomeConnectorSentryOptions(env)
+	const options: Sentry.NodeOptions | undefined =
+		buildHomeConnectorSentryOptions(env)
+	if (options && transport) options.transport = transport
 	if (!options) {
 		return
 	}
@@ -180,6 +186,7 @@ export function initializeHomeConnectorSentry(env: EnvRecord = process.env) {
 		},
 	})
 	Sentry.setTag('service', 'home-connector')
+	Sentry.getClient()?.on('beforeEnvelope', minimizeDiagnostics)
 
 	const homeConnectorId = env.HOME_CONNECTOR_ID?.trim()
 	if (homeConnectorId) {
