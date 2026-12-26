@@ -167,6 +167,7 @@ function extractAlbumFromMetadata(metadata: string | null) {
 }
 
 async function soapRequestOnce(input: {
+	noRedirect?: boolean
 	host: string
 	path: string
 	serviceType: string
@@ -177,6 +178,7 @@ async function soapRequestOnce(input: {
 	let response: Response
 	try {
 		response = await fetch(input.url, {
+			...(input.noRedirect && { redirect: 'error' as const }),
 			method: 'POST',
 			headers: {
 				'Content-Type': 'text/xml; charset="utf-8"',
@@ -1093,4 +1095,67 @@ export async function enqueueSonosEntryIntoQueueLive(input: {
 		numTracksAdded: added,
 		newQueueLength: added,
 	}
+}
+
+// Private playback path. A failed write has an unknown outcome. The parent
+// queue helpers retain their existing behavior.
+export async function childTransportOnce(
+	host: string,
+	action:
+		| 'AddURIToQueue'
+		| 'SetAVTransportURI'
+		| 'SetPlayMode'
+		| 'Seek'
+		| 'Play',
+	item: { uri: string; metadata: string },
+	udn: string,
+	ms: number,
+) {
+	const serviceType = 'urn:schemas-upnp-org:service:AVTransport:1'
+	const path = '/MediaRenderer/AVTransport/Control'
+	const clock = [
+		Math.floor(ms / 3600000),
+		Math.floor(ms / 60000) % 60,
+		Math.floor(ms / 1000) % 60,
+	]
+		.map((v) => String(v).padStart(2, '0'))
+		.join(':')
+	const fields = {
+		AddURIToQueue: `<EnqueuedURI>${encodeXml(item.uri)}</EnqueuedURI><EnqueuedURIMetaData>${encodeXml(item.metadata)}</EnqueuedURIMetaData><DesiredFirstTrackNumberEnqueued>0</DesiredFirstTrackNumberEnqueued><EnqueueAsNext>0</EnqueueAsNext>`,
+		SetAVTransportURI: `<CurrentURI>x-rincon-queue:${encodeXml(udn)}#0</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>`,
+		SetPlayMode: '<NewPlayMode>NORMAL</NewPlayMode>',
+		Seek: `<Unit>REL_TIME</Unit><Target>${clock}</Target>`,
+		Play: '<Speed>1</Speed>',
+	}
+	const xml = await soapRequestOnce({
+		host,
+		path,
+		serviceType,
+		action,
+		url: `http://${host}:1400${path}`,
+		body: `<u:${action} xmlns:u="${serviceType}"><InstanceID>0</InstanceID>${fields[action]}</u:${action}>`,
+		noRedirect: true,
+	})
+	if (
+		action === 'AddURIToQueue' &&
+		['FirstTrackNumberEnqueued', 'NumTracksAdded', 'NewQueueLength'].some(
+			(tag) => extractTag(xml, tag) !== '1',
+		)
+	)
+		throw Error('Unexpected queue state.')
+}
+
+export async function readSpeakerHousehold(host: string) {
+	const serviceType = 'urn:schemas-upnp-org:service:DeviceProperties:1'
+	const path = '/DeviceProperties/Control'
+	const xml = await soapRequestOnce({
+		host,
+		path,
+		serviceType,
+		action: 'GetHouseholdID',
+		url: `http://${host}:1400${path}`,
+		body: `<u:GetHouseholdID xmlns:u="${serviceType}"></u:GetHouseholdID>`,
+		noRedirect: true,
+	})
+	return extractTag(xml, 'CurrentHouseholdID')
 }

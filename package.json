@@ -36,6 +36,7 @@
     "multicast-dns": "^7.2.3",
     "multicast-dns-service-types": "^1.1.0",
     "remix": "3.0.0",
+    "saxes": "^6.0.0",
     "ws": "^8.21.3",
     "zod": "^4.3.6"
   },
