@@ -10,6 +10,7 @@ import {
 } from './repository.ts'
 import {
 	resetMockSonosState,
+	playMockSonosUri,
 	setMockSonosRejectedSpotifyServices,
 } from './mock-driver.ts'
 
@@ -511,6 +512,36 @@ test('sonos grouping and audio input commands work in mock mode', async () => {
 		expect(
 			groupsAfterUngroup.every((group) => group.members.length === 1),
 		).toBe(true)
+	} finally {
+		await storage.close()
+	}
+})
+
+test('player and group diagnostics omit private media references', async () => {
+	const config = createConfig()
+	const storage = await createHomeConnectorStorage(config)
+	const sonos = createSonosAdapter({ config, state: createAppState(), storage })
+	try {
+		const playerId = (await sonos.scan())[0]!.playerId
+		await sonos.adoptPlayer(playerId)
+		for (const prefix of [
+			'/play-on/stream/',
+			'/private-voice/',
+			'/ordinary/',
+		]) {
+			playMockSonosUri({
+				playerId,
+				uri: 'http://local.invalid' + prefix + 'fixture',
+				title: prefix + 'fixture',
+			})
+			const player = await sonos.getPlayerStatus(playerId)
+			const group = await sonos.getGroupStatus(player.group!.groupId, playerId)
+			for (const status of [player, group])
+				if (prefix === '/ordinary/') {
+					expect(status.trackUri).toBe('http://local.invalid/ordinary/fixture')
+					expect(status.trackTitle).toBe('/ordinary/fixture')
+				} else expect(JSON.stringify(status).includes(prefix)).toBe(false)
+		}
 	} finally {
 		await storage.close()
 	}
