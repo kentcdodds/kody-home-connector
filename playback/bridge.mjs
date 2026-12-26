@@ -1,3 +1,4 @@
+import { json } from './limits.mjs'
 import { playerTransport } from './transport.mjs'
 const peers = {
 	home: 'https://home--dodds-family.kody.run/api/v1/playback/redeem',
@@ -20,9 +21,11 @@ export async function redeem(ticket, send = fetch) {
 		reply.status !== 200 ||
 		reply.redirected ||
 		!reply.headers.get('content-type')?.startsWith('application/json')
-	)
+	) {
+		void reply.body?.cancel().catch(() => {})
 		throw Error()
-	const grant = await reply.json()
+	}
+	const grant = await json(reply)
 	if (
 		grant.issuer !== issuer ||
 		!Number.isSafeInteger(grant.expires) ||

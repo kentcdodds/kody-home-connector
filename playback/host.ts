@@ -4,7 +4,12 @@ import { randomUUID } from 'node:crypto'
 
 const unavailable = () =>
 	new Response(null, { status: 503, headers: { 'cache-control': 'no-store' } })
-type Reply = { id: string; result?: unknown; ready?: boolean }
+type Reply = {
+	id: string
+	result?: unknown
+	ready?: boolean
+	heartbeat?: boolean
+}
 
 // Start after the main server is listening. A failed child has no access to
 // connector handles, MCP dispatch, Sentry, integration secrets or stdio.
@@ -13,6 +18,7 @@ export function playbackHost(
 	enabled: boolean,
 	entry = new URL('./worker.mjs', import.meta.url),
 	retryMs = 1000,
+	heartbeatMs = 6500,
 ) {
 	let child: ChildProcess | undefined,
 		ready = false,
@@ -40,6 +46,16 @@ export function playbackHost(
 			})
 			child = worker
 			const startup = setTimeout(() => worker.kill('SIGKILL'), 10000).unref()
+			let lastBeat = performance.now()
+			const watchdog = setInterval(
+				() => {
+					if (ready && performance.now() - lastBeat >= heartbeatMs) {
+						ready = false
+						worker.kill('SIGKILL')
+					}
+				},
+				Math.min(250, heartbeatMs / 2),
+			).unref()
 			const settled = setTimeout(() => {
 				if (ready) failures = 0
 			}, 60000).unref()
@@ -49,11 +65,17 @@ export function playbackHost(
 			worker.once('close', () => {
 				clearTimeout(startup)
 				clearTimeout(settled)
+				clearInterval(watchdog)
 				failed()
 			})
 			worker.on('message', (reply: Reply) => {
 				if (!reply || closed) return
+				if (reply.heartbeat === true) {
+					lastBeat = performance.now()
+					return
+				}
 				if (reply.ready === true) {
+					lastBeat = performance.now()
 					clearTimeout(startup)
 					ready = true
 					return

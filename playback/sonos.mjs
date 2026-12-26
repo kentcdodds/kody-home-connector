@@ -1,3 +1,4 @@
+import { bytes, valid, deadline } from './limits.mjs'
 import { SaxesParser } from 'saxes'
 import { createHash } from 'node:crypto'
 import { isIPv4 } from 'node:net'
@@ -72,8 +73,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 			redirect: 'error',
 			signal: AbortSignal.timeout(850),
 		})
-		if (!reply.ok) fail()
-		const text = await reply.text()
+		const text = (await bytes(reply)).toString('utf8')
 		if (text.length > 1048576 || text.includes(':Fault>')) fail()
 		return text
 	}
@@ -155,6 +155,7 @@ export function sonos(room, send = fetch, now = Date.now) {
 		}
 	}
 	async function apply(expected, previous, cmd) {
+		const stamp = cmd.stamp ?? deadline(cmd.until, now())
 		let uri = previous,
 			first = true
 		async function check() {
@@ -162,7 +163,8 @@ export function sonos(room, send = fetch, now = Date.now) {
 			if (
 				(first && live.generation !== expected) ||
 				(uri ? live.uri !== uri : !live.idle) ||
-				now() >= cmd.until
+				(cmd.replacing && uri === previous && live.mode !== 'STOPPED') ||
+				!valid(stamp, now())
 			)
 				fail()
 			first = false

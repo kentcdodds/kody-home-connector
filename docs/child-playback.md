@@ -55,3 +55,35 @@ Home, compare the portable evaluator in playback/house-policy.ts with Home
 src/permissions.ts and run node playback/permission-contract.mjs against both.
 Use synthetic fixtures only. The standalone lab is a local test fixture with
 fake identities and no production import.
+
+## Review safeguards
+
+Do not enable this draft before independent re-review. A speaker gets one item
+from the tablet. A stopped transport is terminal even when the reported position
+is close to the end. The tablet keeps its own queue and hides repeat, shuffle
+and queue controls for speakers. No elapsed-time heuristic authorizes a
+successor. The receiver retains the revoked child URI privately so that a later
+handoff can replace that exact URI only while still stopped on the pinned, solo
+speaker. A different URI, active playback, an unknown recording state or a
+changed group blocks it.
+
+Each grant and stream carries a monotonic deadline. A one-second or larger
+difference between wall and elapsed time invalidates it. Fresh authorization is
+required. The parent watchdog expects completed supervision passes and kills a
+stalled worker after 6.5 seconds without a heartbeat. Passes share a
+three-second network budget and rotate the starting session. New starts wait for
+recovery of persisted sessions. Reachability and speaker buffering still affect
+cutoff time.
+
+Closed listening records expire after seven days in batches of 128. SQLite has a
+limit of 16,384 pages. Retention runs after supervision. XML and approval bodies
+are limited to one MiB during streaming. The media reader limits each response
+to the requested range. Both private playback and voice routes are excluded from
+HTTP instrumentation. HTTP headers, parsed cookies and request payloads are
+removed before transmitting telemetry. The telemetry regression uses an
+in-memory Sentry transport, randomized values and a loopback client.
+
+To verify the actual production dependencies, build the Dockerfile locally and
+run the image with networking disabled, invoking node --test
+--test-concurrency=1 playback/\*.test.mjs and node
+playback/permission-contract.mjs inside the container.

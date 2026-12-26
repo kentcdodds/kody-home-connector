@@ -20,7 +20,7 @@ const request = () =>
 		method: 'POST',
 		headers: { 'x-playback-ticket': ticket },
 	})
-function host(t, source, enabled = true) {
+function host(t, source, enabled = true, timeout) {
 	const dir = mkdtempSync(join(tmpdir(), 'supervisor-'))
 	const file = join(dir, 'fixture.mjs')
 	if (source) writeFileSync(file, source)
@@ -29,6 +29,7 @@ function host(t, source, enabled = true) {
 		enabled,
 		source ? pathToFileURL(file) : undefined,
 		40,
+		timeout,
 	)
 	t.after(() => {
 		h.close()
@@ -115,4 +116,83 @@ test('pinned issuer, expiry, command separation and replay', async (t) => {
 		redeem(ticket, async () => Response.json({ ...grant, expires: 0 })),
 	)
 	assert.equal(writes, 1)
+})
+test('a worker hung after ready is killed and restarted', async (t) => {
+	const { dir } = host(
+		t,
+		`
+ import {appendFileSync} from 'node:fs'
+ appendFileSync(process.env.PLAYBACK_PATH,'x')
+ process.send({ready:true})
+ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0)
+ `,
+		true,
+		150,
+	)
+	const path = join(dir, 'child-playback')
+	for (let i = 0; i < 75; i++) {
+		if (existsSync(path) && statSync(path).size >= 2) return
+		await delay(20)
+	}
+	assert.fail('ready worker was not restarted')
+})
+test('oversize grant is cancelled at the byte limit', async () => {
+	let cancelled = false
+	await assert.rejects(
+		redeem(
+			ticket,
+			async () =>
+				new Response(
+					new ReadableStream(
+						{
+							pull(c) {
+								if (this.sent) c.close()
+								else {
+									this.sent = true
+									c.enqueue(new Uint8Array(1048577))
+								}
+							},
+							cancel() {
+								cancelled = true
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+					{ headers: { 'content-type': 'application/json' } },
+				),
+		),
+	)
+	assert.equal(cancelled, true)
+})
+import { deadline, valid, bytes } from './limits.mjs'
+test('monotonic horizon wins over small drift and rejects a large jump in either direction', () => {
+	const stamp = deadline(14000, 10000, 200)
+	assert.equal(valid(stamp, 13999, 4199), true)
+	assert.equal(valid(stamp, 13500, 4200), false)
+	assert.equal(valid(stamp, 11000, 200), false)
+	assert.equal(valid(stamp, 9000, 200), false)
+})
+test('oversize declared and chunked bodies cancel without consuming the tail', async () => {
+	for (const length of ['9999', null]) {
+		let cancelled = false,
+			pulls = 0
+		const res = new Response(
+			new ReadableStream(
+				{
+					pull(c) {
+						pulls++
+						c.enqueue(new Uint8Array(3))
+					},
+					cancel() {
+						cancelled = true
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			{ headers: length ? { 'content-length': length } : {} },
+		)
+		await assert.rejects(bytes(res, 5))
+		assert.equal(cancelled, true)
+		assert.equal(pulls, length ? 0 : 2)
+	}
 })

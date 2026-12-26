@@ -54,6 +54,7 @@ export function playback(
 		allowance.observe(s.key, o.playedMs)
 		return o
 	}
+	let cursor = 0
 	function stop(s) {
 		if (!s) return
 		// Invalidate delivery before attempting I/O. Retain a fence on ambiguity.
@@ -194,7 +195,7 @@ export function playback(
 						? o.page === 'player'
 						: ['watch', 'photos'].includes(o.page)),
 			)
-		} else requireTrue(o.solo === true)
+		} else requireTrue(o.solo === true && !o.terminal)
 		requireTrue(
 			o.owner === s.key ||
 				(o.owner === null && o.idle === true && s.fresh === true),
@@ -312,7 +313,7 @@ export function playback(
 				(!s.sleepUntil || s.sleepUntil > now()) &&
 				s.revision === revision,
 		)
-		observe(s)
+		requireTrue(!observe(s).terminal)
 		return s
 	}
 	function guard(s, action, volume) {
@@ -476,6 +477,11 @@ export function playback(
 					integer(index, queue.length - 1) &&
 					typeof playing === 'boolean',
 			)
+			if (
+				output.manualOnly &&
+				rooms().some((r) => r.id === room && r.kind === 'speaker')
+			)
+				requireTrue(repeat === 'off' && !mixed)
 			const item = queue[index]
 			const session = initialize({
 				repeat,
@@ -513,6 +519,10 @@ export function playback(
 			const player = child(auth)
 			refresh?.(player)
 			const s = active(player, revision)
+			if (output.manualOnly && s.kind === 'speaker')
+				requireTrue(
+					!['repeat', 'shuffle', 'edit', 'undo', 'select'].includes(action),
+				)
 			const { media, r } = access(s, action, value)
 			if (action === 'stop' || action === 'tablet') {
 				const { owned, ...result } = stop(s)
@@ -635,8 +645,11 @@ export function playback(
 			)
 			return media.read(offset, Math.min(length, media.size - offset))
 		},
-		tick() {
-			for (const row of sql('SELECT state FROM play_sessions').all()) {
+		tick(withinBudget = () => true) {
+			const rows = sql('SELECT state FROM play_sessions ORDER BY player').all()
+			for (let n = 0; n < rows.length && withinBudget(); n++) {
+				const row = rows[cursor % rows.length]
+				cursor = (cursor + 1) % rows.length
 				const s = parse(row)
 				try {
 					if (
@@ -651,6 +664,13 @@ export function playback(
 						continue
 					}
 					const o = observe(s)
+					if (
+						o.terminal ||
+						(o.ended && s.kind === 'speaker' && output.manualOnly)
+					) {
+						stop(s)
+						continue
+					}
 					if (o.ended) {
 						refresh?.(s.player)
 						access(s)

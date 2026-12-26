@@ -1,3 +1,4 @@
+import { deadline, elapsed } from './limits.mjs'
 import { Worker } from 'node:worker_threads'
 import { lan } from './sonos.mjs'
 export function network(config) {
@@ -32,23 +33,25 @@ export function network(config) {
 		resourceLimits: { maxOldGenerationSizeMb: 32 },
 	})
 	// Only the isolated supervisor waits. LAN reads continue independently.
-	return (room, op, ...args) => {
+	let passEnd = Infinity
+	function rpc(room, op, ...args) {
+		const wait = Math.min(
+			passEnd - elapsed(),
+			op === 'apply' ? 4400 : op === 'refresh' ? 2100 : 1100,
+		)
+		if (wait <= 0) throw Error()
 		const buffer = new SharedArrayBuffer(op === 'refresh' ? 1048580 : 4096),
 			flag = new Int32Array(buffer, 0, 1)
 		thread.postMessage({ buffer, room, op, args })
-		if (
-			Atomics.wait(
-				flag,
-				0,
-				0,
-				op === 'apply' ? 4400 : op === 'refresh' ? 2100 : 1100,
-			) === 'timed-out'
-		)
-			throw Error()
+		if (Atomics.wait(flag, 0, 0, wait) === 'timed-out') throw Error()
 		const n = Atomics.load(flag, 0)
 		if (n <= 0) throw Error()
 		return JSON.parse(Buffer.from(buffer, 4, n).toString())
 	}
+	rpc.bound = (end) => {
+		passEnd = end
+	}
+	return rpc
 }
 export function receiver(db, listen, call, resolve, now = Date.now) {
 	db.exec(
@@ -66,6 +69,19 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 	function inspect(room) {
 		const live = call(room, 'inspect')
 		const state = saved(room)
+		if (state?.revoked) {
+			const idle =
+				live.idle ||
+				(state.uri === live.uri && live.mode === 'STOPPED' && !live.playing)
+			return {
+				...live,
+				idle,
+				owner: idle ? null : 'occupied',
+				safe: true,
+				solo: true,
+				recording: false,
+			}
+		}
 		const owned = [state, state?.previous].find((s) => s && s.uri === live.uri)
 		if (!owned)
 			return {
@@ -75,16 +91,8 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 				solo: true,
 				recording: false,
 			}
-		const ended =
-			live.mode === 'STOPPED' &&
-			owned.playing &&
-			owned.started &&
-			owned.ms >= owned.duration - 3000
-		const ms = ended
-			? owned.duration
-			: live.mode === 'STOPPED'
-				? owned.ms
-				: live.ms
+		const terminal = live.mode === 'STOPPED' || live.mode === 'NO_MEDIA_PRESENT'
+		const ms = terminal ? owned.ms : live.ms
 		const playedMs =
 			owned.playedMs +
 			(owned.started && owned.playing ? Math.max(0, now() - owned.at) : 0)
@@ -97,16 +105,18 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			until: owned.until,
 			playedMs,
 			ms,
-			ended,
+			terminal,
 			solo: true,
 			safe: true,
 			recording: false,
 		}
 	}
 	return {
+		manualOnly: true,
 		inspect,
 		apply(room, generation, cmd) {
-			const prior = saved(room)
+			let prior = saved(room)
+			if (prior?.revoked && call(room, 'inspect').idle) prior = null
 			const media = resolve(cmd)
 			if (!media?.url || !cmd.path || cmd.until <= now()) throw Error()
 			const uri = 'http://' + listen.host + ':' + listen.port + cmd.path
@@ -124,6 +134,8 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 			save(room, { ...state, previous: prior })
 			call(room, 'apply', generation, prior?.uri ?? null, {
 				...cmd,
+				stamp: deadline(cmd.until),
+				replacing: !!prior?.revoked,
 				uri,
 				media,
 			})
@@ -145,7 +157,8 @@ export function receiver(db, listen, call, resolve, now = Date.now) {
 		},
 		release(room) {
 			call(room, 'revoke')
-			db.prepare('DELETE FROM receivers WHERE room=?').run(room)
+			const prior = saved(room)
+			if (prior) save(room, { uri: prior.uri, revoked: true })
 		},
 	}
 }

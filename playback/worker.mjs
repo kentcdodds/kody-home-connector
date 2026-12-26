@@ -17,7 +17,11 @@ const config = existsSync(path)
 	? JSON.parse(readFileSync(path, 'utf8'))
 	: { rooms: [] }
 const { run, tick } = supervisor(db, config, network(config))
-setInterval(tick, 500)
+// Liveness means a supervision pass returned, not merely that IPC responded.
+setInterval(() => {
+	tick()
+	process.send({ heartbeat: true })
+}, 500)
 process.on('disconnect', () => process.exit())
 process.on('message', async ({ id, ticket }) => {
 	try {

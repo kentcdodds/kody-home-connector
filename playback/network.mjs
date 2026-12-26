@@ -1,3 +1,4 @@
+import { bytes, valid } from './limits.mjs'
 import { parentPort, workerData } from 'node:worker_threads'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
@@ -52,8 +53,11 @@ parentPort.on('message', async ({ buffer, room, op, args }) => {
 					signal: AbortSignal.timeout(1800),
 				},
 			)
-			if (reply.status !== 200 || reply.redirected) fail()
-			const data = Buffer.from(await reply.arrayBuffer())
+			if (reply.status !== 200 || reply.redirected) {
+				void reply.body?.cancel().catch(() => {})
+				fail()
+			}
+			const data = await bytes(reply)
 			new Uint8Array(buffer, 4).set(data)
 			Atomics.store(flag, 0, data.length)
 			Atomics.notify(flag, 0)
@@ -67,7 +71,10 @@ parentPort.on('message', async ({ buffer, room, op, args }) => {
 		else if (op === 'apply') {
 			const cmd = args[2]
 			if (cmd.stop) streams.delete(peer)
-			else streams.set(peer, cmd)
+			else {
+				if (!valid(cmd.stamp)) fail()
+				streams.set(peer, cmd)
+			}
 			try {
 				await output.apply(...args)
 			} catch {

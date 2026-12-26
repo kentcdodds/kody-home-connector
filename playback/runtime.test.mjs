@@ -99,7 +99,7 @@ function lab(t) {
 		})
 	const parent = (action) =>
 		host.run({ issuer: 'home', expires: Date.now() + 8000, action })
-	return { start, playerRun, parent, writes, live, host, assignment, open }
+	return { db, start, playerRun, parent, writes, live, host, assignment, open }
 }
 test('hosted book handoff, volume cap, pause, next podcast, parent stop', (t) => {
 	const { start, playerRun, parent, writes, live } = lab(t)
@@ -230,4 +230,124 @@ test('reader pins the NAS origin, approved range and socket, then fences an open
 	streams.clear()
 	assert.throws(() => reader.info('speaker', 'test'))
 	assert.equal(calls, 1)
+})
+
+test('one hour clock rollback invalidates the current session and stream', (t) => {
+	const { start, host, live } = lab(t)
+	start()
+	const before = Date.now()
+	const streams = new Map([
+		[
+			'den',
+			{ until: before + 4000, path: '/play-on/stream/id', media: { size: 4 } },
+		],
+	])
+	const reader = mediaReader(streams)
+	reader.info('den', 'id')
+	t.mock.method(Date, 'now', () => before - 3600000)
+	host.tick()
+	assert.equal(live.playing, false)
+	assert.throws(() => reader.info('den', 'id'))
+})
+for (const poll of [false, true])
+	test('external stop at 68/70 is terminal, parent poll ' + poll, (t) => {
+		const { start, host, live, parent, writes } = lab(t)
+		start()
+		live.ms = 68000
+		host.tick()
+		live.playing = false
+		live.mode = 'STOPPED'
+		const count = writes.length
+		if (poll) parent({ kind: 'listening' })
+		host.tick()
+		assert.equal(writes.length, count)
+		assert.equal(parent({ kind: 'listening' }).items.length, 0)
+	})
+test('parent stop permits a second handoff only over the same stopped URI', (t) => {
+	const { start, live, parent } = lab(t)
+	start()
+	parent({
+		kind: 'manage',
+		requestId: crypto.randomUUID(),
+		change: { targets: parent({ kind: 'listening' }).items },
+	})
+	const revoked = live.uri
+	live.uri = 'other'
+	assert.throws(start)
+	live.uri = revoked
+	live.mode = 'PLAYING'
+	live.playing = true
+	assert.throws(start)
+	live.mode = 'STOPPED'
+	live.playing = false
+	assert.equal(start().active.playing, true)
+	assert.notEqual(live.uri, revoked)
+})
+test('closed listening rows expire and database growth is capped', (t) => {
+	const { db, host } = lab(t)
+	db.exec("INSERT INTO listening_time VALUES('old','kid','book',1,1,1)")
+	host.tick()
+	assert.equal(
+		db.prepare('SELECT count(*) AS n FROM listening_time').get().n,
+		0,
+	)
+	assert.ok(db.prepare('PRAGMA max_page_count').get().max_page_count <= 16384)
+})
+test('oversize speaker responses cancel before draining', async () => {
+	let cancelled = 0
+	const send = async () =>
+		new Response(
+			new ReadableStream(
+				{
+					pull(c) {
+						if (this.sent) c.close()
+						else {
+							this.sent = true
+							c.enqueue(new Uint8Array(1048577))
+						}
+					},
+					cancel() {
+						cancelled++
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+		)
+	const output = sonos(
+		{ id: 'den', host: '192.168.1.2', udn: 'uuid:TEST', household: 'test' },
+		send,
+	)
+	await assert.rejects(output.inspect())
+	assert.ok(cancelled > 0)
+})
+test('failed retention cannot veto a policy stop', (t) => {
+	const { db, start, assignment, host, live } = lab(t)
+	start()
+	db.exec(`INSERT INTO listening_time VALUES('old','kid','book',1,1,1);
+ CREATE TRIGGER keep_history BEFORE DELETE ON listening_time BEGIN SELECT RAISE(ABORT,'failure'); END`)
+	assignment.policy.rules = []
+	host.tick()
+	assert.equal(live.playing, false)
+	assert.equal(db.prepare('SELECT count(*) AS n FROM play_sessions').get().n, 0)
+})
+test('speaker pilot rejects a repeat command and a stale play after an external stop', (t) => {
+	const { start, playerRun, live } = lab(t)
+	const { active } = start()
+	assert.throws(() =>
+		playerRun({ action: 'repeat', revision: active.revision, value: 1 }),
+	)
+	live.mode = 'STOPPED'
+	live.playing = false
+	assert.throws(() => playerRun({ action: 'play', revision: active.revision }))
+})
+test('no renewal or automatic repeat after a rollback even when the clock is restored', (t) => {
+	const { start, host, live, db } = lab(t)
+	start()
+	const before = Date.now()
+	const mocked = t.mock.method(Date, 'now', () => before - 3600000)
+	host.tick()
+	mocked.mock.restore()
+	host.tick()
+	assert.equal(live.playing, false)
+	assert.equal(db.prepare('SELECT count(*) AS n FROM play_sessions').get().n, 0)
 })

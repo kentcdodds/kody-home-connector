@@ -1,9 +1,11 @@
+import { deadline, valid, json, elapsed } from './limits.mjs'
 import { bridge } from './bridge.mjs'
 import { playback } from './sessions.mjs'
 import { housePermit } from './permissions.mjs'
 import { evaluateHouse } from './house-policy.ts'
 import { receiver } from './output.mjs'
 export function supervisor(db, config, call, send = fetch) {
+	db.exec('PRAGMA max_page_count=16384')
 	const snapshots = new Map()
 	const renewing = new Set()
 	db.exec(
@@ -11,7 +13,10 @@ export function supervisor(db, config, call, send = fetch) {
 	)
 	function active(player) {
 		const grant = snapshots.get(player)
-		if (!grant || grant.expires <= Date.now()) throw Error()
+		if (!grant || !valid(grant.stamp) || grant.expires <= Date.now()) {
+			snapshots.delete(player)
+			throw Error()
+		}
 		return grant
 	}
 	function catalog(player, item) {
@@ -29,6 +34,7 @@ export function supervisor(db, config, call, send = fetch) {
 	)
 	function update(player, previous, fresh) {
 		if (
+			!valid(previous.stamp) ||
 			fresh.player !== player ||
 			fresh.assignment?.who?.device !== player ||
 			!Number.isSafeInteger(fresh.expires) ||
@@ -38,7 +44,11 @@ export function supervisor(db, config, call, send = fetch) {
 		)
 			throw Error()
 		if (snapshots.get(player) === previous)
-			snapshots.set(player, { ...fresh, lease: previous.lease })
+			snapshots.set(player, {
+				...fresh,
+				stamp: deadline(fresh.expires),
+				lease: previous.lease,
+			})
 	}
 	const service = playback(db, {
 		refresh(player) {
@@ -46,7 +56,7 @@ export function supervisor(db, config, call, send = fetch) {
 			if (!previous.lease) throw Error()
 			update(player, previous, call(null, 'refresh', previous.lease))
 		},
-		now: Date.now,
+		now: () => Date.now(),
 		identify: (a) => a,
 		rooms: () => config.rooms,
 		permit: housePermit(evaluateHouse, (player) => active(player).assignment),
@@ -78,8 +88,9 @@ export function supervisor(db, config, call, send = fetch) {
 	})
 	const current = (player) =>
 		db.prepare('SELECT 1 FROM play_sessions WHERE player=?').get(player)
-	const run = bridge(db, service, ({ action, expires }) => {
+	const dispatch = bridge(db, service, ({ action, expires }) => {
 		const { player, request } = action
+		if (request.action === 'start' && recovering.size) throw Error()
 		if (current(player)) {
 			if (request.action === 'start') throw Error()
 			const previous = active(player)
@@ -87,7 +98,8 @@ export function supervisor(db, config, call, send = fetch) {
 				action.assignment.policy.revision >= previous.assignment.policy.revision
 			)
 				previous.assignment = action.assignment
-		} else snapshots.set(player, { ...action, expires })
+		} else
+			snapshots.set(player, { ...action, expires, stamp: deadline(expires) })
 	})
 	async function refresh(player, previous) {
 		renewing.add(player)
@@ -102,8 +114,11 @@ export function supervisor(db, config, call, send = fetch) {
 					signal: AbortSignal.timeout(2500),
 				},
 			)
-			if (reply.status !== 200 || reply.redirected) throw Error()
-			const fresh = await reply.json()
+			if (reply.status !== 200 || reply.redirected) {
+				void reply.body?.cancel().catch(() => {})
+				throw Error()
+			}
+			const fresh = await json(reply)
 			update(player, previous, fresh)
 		} catch {
 			if (snapshots.get(player) === previous) previous.expires = 0
@@ -111,21 +126,48 @@ export function supervisor(db, config, call, send = fetch) {
 			renewing.delete(player)
 		}
 	}
+	const recovering = new Set(
+		db
+			.prepare('SELECT player FROM play_sessions')
+			.all()
+			.map((row) => row.player),
+	)
+	function run(grant) {
+		call.bound?.(elapsed() + 4800)
+		try {
+			return dispatch(grant)
+		} finally {
+			call.bound?.(Infinity)
+		}
+	}
 	function tick() {
 		for (const [key, grant] of snapshots) {
-			if (!current(key)) {
+			if (!valid(grant.stamp) || !current(key)) {
 				snapshots.delete(key)
 				continue
 			}
 			if (
 				grant.lease &&
 				!renewing.has(key) &&
-				grant.expires - Date.now() < 6000 &&
+				grant.stamp.limit - elapsed() < 6000 &&
 				grant.expires > Date.now()
 			)
 				void refresh(key, grant)
 		}
-		service.tick()
+		const end = elapsed() + 3000
+		call.bound?.(end)
+		try {
+			service.tick(() => elapsed() < end)
+		} finally {
+			call.bound?.(Infinity)
+		}
+		for (const key of recovering) if (!current(key)) recovering.delete(key)
+		// Housekeeping runs after supervision and can never veto a stop.
+		try {
+			db.prepare(
+				'DELETE FROM listening_time WHERE session IN (SELECT session FROM listening_time WHERE closed=1 AND until<? LIMIT 128)',
+			).run(Date.now() - 7 * 86400000)
+		} catch {}
 	}
 	// A process restart cannot inherit an online approval. Reconcile ownership
 	// and stop by observation before accepting a new start.

@@ -20,6 +20,8 @@ test('serialized diagnostics retain timings and error locations without request 
 	const http = await import('node:http')
 	const marker = crypto.randomUUID()
 	const headers = {
+		'x-playback-ticket': marker,
+		'x-playback-lease': marker,
 		authorization: 'Bearer ' + marker,
 		cookie: 'id=' + marker,
 		'mcp-session-id': marker,
@@ -55,6 +57,7 @@ test('serialized diagnostics retain timings and error locations without request 
 	server.listen(0, '127.0.0.1')
 	await once(server, 'listening')
 	for (const path of [
+		'/private/child-playback',
 		'/private-voice/' + marker + '.wav',
 		'/control?source=' + marker,
 	]) {
@@ -80,6 +83,12 @@ test('serialized diagnostics retain timings and error locations without request 
 	}
 	await Sentry.flush(2000)
 	const data = sent.join('')
+	assert.equal(
+		sent
+			.flatMap((s) => JSON.parse(s)[1])
+			.filter(([h]) => h.type === 'transaction').length,
+		1,
+	)
 	assert.ok(
 		data.includes('transaction') &&
 			data.includes('stacktrace') &&

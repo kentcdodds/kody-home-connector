@@ -1,11 +1,16 @@
+import { bytes, deadline, valid } from './limits.mjs'
 export function mediaReader(streams, send = fetch) {
 	const fail = () => {
 		throw Error()
 	}
 	function scope(peer, ticket) {
 		const s = streams.get(peer)
-		if (!s || s.until <= Date.now() || s.path !== '/play-on/stream/' + ticket)
+		if (s && !s.stamp) s.stamp = deadline(s.until)
+		if (s && !valid(s.stamp)) {
+			streams.delete(peer)
 			fail()
+		}
+		if (!s || s.path !== '/play-on/stream/' + ticket) fail()
 		return s
 	}
 	const reader = {
@@ -38,7 +43,10 @@ export function mediaReader(streams, send = fetch) {
 				await res.body?.cancel()
 				fail()
 			}
-			return new Uint8Array(await res.arrayBuffer())
+			const data = await bytes(res, length)
+			scope(peer, ticket)
+			if (data.length !== length) fail()
+			return data
 		},
 	}
 	return reader
