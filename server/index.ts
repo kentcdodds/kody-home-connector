@@ -127,9 +127,18 @@ async function main() {
 		connector.phone,
 	)
 
+	let playback:
+		| ReturnType<typeof import('../playback/host.ts').playbackHost>
+		| undefined
 	const handler = createRequestListener(
 		async (request) => {
 			try {
+				if (
+					playback &&
+					new URL(request.url).pathname === '/private/child-playback'
+				) {
+					return playback.handle(request)
+				}
 				const oauthResponse = await oauth.handle(request)
 				if (oauthResponse) return oauthResponse
 
@@ -169,6 +178,15 @@ async function main() {
 	})
 
 	server.listen(connector.config.port, () => {
+		if (process.env.CHILD_PLAYBACK === '1') {
+			void import('../playback/host.ts')
+				.then(({ playbackHost }) => {
+					if (!server.listening) return
+					playback = playbackHost(connector.config.dataPath, true)
+					server.once('close', () => playback?.close())
+				})
+				.catch(() => {})
+		}
 		connector.logger.info(
 			'server.http.listening',
 			`home MCP listening on http://localhost:${connector.config.port} (public ${connector.config.mcpUrl})`,
