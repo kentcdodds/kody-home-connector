@@ -27,11 +27,14 @@ const server = createServer(async (req, res) => {
 			!streams.has(peer)
 		)
 			fail()
+		const abort = new AbortController()
+		res.once('close', () => abort.abort())
 		const result = serveItem(
 			reader,
 			peer,
 			new Request('http://local.invalid' + req.url, {
 				method: req.method,
+				signal: abort.signal,
 				headers: req.headers,
 			}),
 		)

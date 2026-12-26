@@ -71,7 +71,7 @@ export function playerTransport(
 			)
 		)
 			throw Error('Invalid request')
-		claim(requestId, expires, t, action === 'stop')
+		claim(requestId, expires, t, action === 'stop' || action === 'pause')
 		if (action === 'start') {
 			service.start(auth, {
 				room: destination,
@@ -89,6 +89,10 @@ export function playerTransport(
 		if (action === 'stop') {
 			const result = service.stopPlayer(auth, revision)
 			return snapshot(auth, result.item, { ...result, playing: false })
+		}
+		if (action === 'pause') {
+			const paused = service.pausePlayer(auth, revision)
+			return snapshot(auth, paused.item)
 		}
 		const before = service.status(auth)
 		if (!before || before.revision !== revision) throw Error('Refresh playback')

@@ -103,19 +103,22 @@ export function playback(
 				)
 			}
 			// Pause retains the URI. Stop it explicitly before releasing ownership.
-			if (!speaker || o.playing || o.mode === 'PAUSED_PLAYBACK') {
+			const restore =
+				s.fadeBase !== undefined &&
+				s.fadeLevel === o.volume &&
+				s.fadeBase !== o.volume
+					? { from: o.volume, to: Math.min(s.cap, s.fadeBase) }
+					: undefined
+			if (
+				!speaker ||
+				o.playing ||
+				o.mode === 'PAUSED_PLAYBACK' ||
+				(restore && o.mode === 'STOPPED')
+			) {
 				requireTrue(speaker || !s.stopSent)
 				s.stopSent = true
 				persistClose(s)
-				output.stop(
-					s.room,
-					s.key,
-					o.generation,
-					s.item,
-					s.fadeBase !== undefined && s.fadeLevel === o.volume
-						? { from: o.volume, to: Math.min(s.cap, s.fadeBase) }
-						: undefined,
-				)
+				output.stop(s.room, s.key, o.generation, s.item, restore)
 				const after = output.inspect(s.room)
 				requireTrue(
 					after.owner === null ||
@@ -157,6 +160,17 @@ export function playback(
 				integer(media.duration, Number.MAX_SAFE_INTEGER) &&
 				media.duration > 0,
 		)
+		if (output.manualOnly && media.typeMime)
+			requireTrue(
+				[
+					'audio/mpeg',
+					'audio/mpeg3',
+					'audio/mp3',
+					'audio/mp4',
+					'audio/x-m4a',
+					'audio/x-m4b',
+				].includes(media.typeMime),
+			)
 		if (media.kind === 'spotify') {
 			const a = media.spotify
 			requireTrue(
@@ -229,7 +243,23 @@ export function playback(
 		return { r, media, o, kind: room.kind }
 	}
 	function dispatch(s, renew = false, action = 'play', volume) {
-		const { r, media, o, kind } = access(s, action, volume)
+		const priorUntil = s.until
+		const intent = renew
+			? 'renew'
+			: s.fresh
+				? 'start'
+				: action === 'adjust'
+					? 'volume'
+					: action
+		const verb = action === 'adjust' ? 'play' : action
+		const { r, media, o, kind } = access(s, verb, volume)
+		const mayPlay = ['start', 'play', 'next', 'previous', 'select'].includes(
+			intent,
+		)
+		if (output.manualOnly && !mayPlay && intent !== 'pause')
+			s.playing = o.playing
+		if (output.manualOnly && ['volume', 'renew', 'pause'].includes(intent))
+			s.ms = o.ms
 		const t = now()
 		const end = Math.min(
 			r.until,
@@ -265,16 +295,20 @@ export function playback(
 		delete s.fresh
 		s.pending = true
 		save(s)
-		const latest = access({ ...s, fresh: o.owner === null }, action, volume)
+		const latest = access({ ...s, fresh: o.owner === null }, verb, volume)
 		requireTrue(
 			latest.media.kind === media.kind &&
 				latest.r.cap >= s.volume &&
 				latest.r.until >= until &&
 				latest.o.generation === o.generation &&
+				(!priorUntil || priorUntil > now()) &&
 				now() < until,
 		)
 		output.apply(s.room, o.generation, {
 			renew,
+			intent,
+			priorUntil,
+			observedMs: o.ms,
 			player: s.player,
 			owner: s.key,
 			item: s.item,
@@ -445,7 +479,7 @@ export function playback(
 						requireTrue(volume <= observed.volume)
 						s.volume = volume
 						s.revision = randomUUID()
-						const updated = guard(s)
+						const updated = guard(s, 'adjust')
 						return { room: s.room, state: 'changed', volume: updated.volume }
 					} catch {
 						return { room: s.room, state: 'unknown' }
@@ -554,13 +588,23 @@ export function playback(
 					!s.closing &&
 					s.until > now(),
 			)
-			// The redeemed command includes the current assignment. Stop needs no
-			// renewal or successful progress write before it can silence our own item.
-			access(s, 'stop')
+			// Cancel the authenticated player's own revision before any I/O.
+			// stop() still verifies ownership before a physical write.
 			const result = stop(s)
 			requireTrue(result.owned)
 			sql('DELETE FROM play_returns WHERE player=?').run(player)
 			return { ...view(s), ms: result.ms, playing: false }
+		},
+		pausePlayer(auth, revision) {
+			const s = current(child(auth))
+			requireTrue(!!s && s.revision === revision && !s.pending && !s.closing)
+			try {
+				return this.command(auth, revision, 'pause')
+			} catch {
+				// A failed pause must never be followed by a playing renewal.
+				if (!stopping.has(s.key) && current(s.player)?.key === s.key) stop(s)
+				refuse()
+			}
 		},
 		command(auth, revision, action, value) {
 			const player = child(auth)

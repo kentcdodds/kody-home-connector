@@ -207,7 +207,16 @@ export function sonos(room, send = fetch, now = Date.now) {
 		}
 		async function write(action, fields) {
 			const live = await check()
-			if (action === 'Play' && live.volume > cmd.volume) fail()
+			if (action === 'Play') {
+				// A loaded URI normally reports STOPPED before Play. A reset position
+				// after Seek is evidence of cancellation, never permission to restart.
+				if (
+					live.volume > cmd.volume ||
+					(live.mode === 'STOPPED' &&
+						(previous === cmd.uri || Math.abs(live.ms - cmd.ms) >= 1000))
+				)
+					fail()
+			}
 			authorize()
 			await soap(av, action, instance + fields)
 			if (action === 'Pause') expectedMode = 'PAUSED_PLAYBACK'
@@ -228,11 +237,15 @@ export function sonos(room, send = fetch, now = Date.now) {
 			if (before.playing || before.mode === 'PAUSED_PLAYBACK') {
 				authorize()
 				await soap(av, 'Stop', instance)
-				if (cmd.restore && before.volume === cmd.restore.from) {
-					expectedMode = 'STOPPED'
-					await check()
-					await setVolume(cmd.restore.to)
-				}
+				expectedMode = 'STOPPED'
+			}
+			if (
+				cmd.restore &&
+				before.volume === cmd.restore.from &&
+				expectedMode === 'STOPPED'
+			) {
+				await check()
+				await setVolume(cmd.restore.to)
 			}
 			return
 		}
@@ -252,7 +265,10 @@ export function sonos(room, send = fetch, now = Date.now) {
 		if (!cmd.renew) {
 			const after = await check()
 			if (!cmd.playing && after.playing) await write('Pause', '')
-			if (Math.abs(after.ms - cmd.ms) >= 1000) {
+			if (
+				!['volume', 'pause', 'play'].includes(cmd.intent) &&
+				Math.abs(after.ms - cmd.ms) >= 1000
+			) {
 				const clock = [
 					Math.floor(cmd.ms / 3600000),
 					Math.floor(cmd.ms / 60000) % 60,
@@ -265,7 +281,11 @@ export function sonos(room, send = fetch, now = Date.now) {
 					'<Unit>REL_TIME</Unit><Target>' + clock + '</Target>',
 				)
 			}
-			if (cmd.playing && !(await check()).playing)
+			if (
+				cmd.playing &&
+				['start', 'play', 'next', 'previous', 'select'].includes(cmd.intent) &&
+				!(await check()).playing
+			)
 				await write('Play', '<Speed>1</Speed>')
 		}
 	}

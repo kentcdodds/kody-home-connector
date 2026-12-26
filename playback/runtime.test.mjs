@@ -54,7 +54,10 @@ function lab(t) {
 		if (op === 'refresh')
 			return { player, assignment, items, expires: Date.now() + 8000 }
 		if (faults.offline && op !== 'revoke') throw Error()
-		if (op === 'inspect') return { ...live }
+		if (op === 'inspect') {
+			faults.onInspect?.()
+			return { ...live }
+		}
 		if (op === 'revoke') return
 		assert.equal(generation, live.generation)
 		assert.equal(uri || '', live.uri)
@@ -81,6 +84,7 @@ function lab(t) {
 	}
 	const open = () =>
 		supervisor(db, config, call, () => {
+			if (faults.pending) return new Promise(() => {})
 			throw Error()
 		})
 	const host = open()
@@ -159,7 +163,10 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 		udn: 'uuid:TEST',
 		household: 'test',
 	}
-	let mode = 'PLAYING',
+	let position = '0:00:12',
+		onSeek = () => {},
+		plays = 0,
+		mode = 'PLAYING',
 		volume = 8,
 		afterStop = () => {},
 		device = '<root><device><UDN>uuid:TEST</UDN></device></root>',
@@ -194,9 +201,17 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 					: mode) +
 				'</CurrentTransportState>',
 			GetVolume: '<CurrentVolume>' + volume + '</CurrentVolume>',
-			GetPositionInfo: '<RelTime>0:00:12</RelTime>',
+			GetPositionInfo: '<RelTime>' + position + '</RelTime>',
+		}
+		if (action === 'SetAVTransportURI') {
+			uri = 'child'
+			mode = 'STOPPED'
+			position = '0:00:00'
+			return new Response('ok')
 		}
 		if (['Stop', 'Play', 'Seek', 'SetVolume'].includes(action)) {
+			if (action === 'Play') plays++
+			if (action === 'Seek') onSeek()
 			writes++
 			if (action === 'Stop') afterStop()
 			if (action === 'SetVolume')
@@ -299,6 +314,53 @@ test('SOAP refuses a late takeover, group and identity change', async (t) => {
 				assert.equal(volume, change === 'none' ? 8 : change === 'adult' ? 0 : 5)
 			},
 		)
+	await t.test(
+		'only explicit play intent can resume a paused receiver',
+		async () => {
+			mode = 'PAUSED_PLAYBACK'
+			uri = 'child'
+			volume = 8
+			for (const intent of ['volume', 'seek', 'renew', 'play']) {
+				const g = (await driver.inspect()).generation
+				await driver.apply(g, uri, {
+					uri,
+					ms: 12000,
+					volume: 6,
+					playing: true,
+					intent,
+					renew: intent === 'renew',
+					until: Date.now() + 3000,
+				})
+				assert.equal(plays, intent === 'play' ? 1 : 0)
+			}
+		},
+	)
+	await t.test(
+		'a reset during the initial seek cancels explicit start',
+		async () => {
+			for (const reset of [true, false]) {
+				uri = ''
+				mode = 'STOPPED'
+				volume = 8
+				plays = 0
+				onSeek = () => {
+					position = reset ? '0:00:00' : '0:00:12'
+				}
+				const g = (await driver.inspect()).generation
+				const result = driver.apply(g, null, {
+					uri: 'child',
+					ms: 12000,
+					volume: 8,
+					playing: true,
+					intent: 'start',
+					until: Date.now() + 3000,
+				})
+				if (reset) await assert.rejects(result)
+				else await result
+				assert.equal(plays, reset ? 0 : 1)
+			}
+		},
+	)
 	await t.test('only the root device UDN proves identity', async () => {
 		device =
 			'<root><device><UDN>uuid:TEST</UDN><deviceList><device><UDN>uuid:MEDIA</UDN></device></deviceList></device></root>'
@@ -638,4 +700,45 @@ test('seeded interleavings never restart stopped audio or change a takeover', (t
 		}
 	}
 	assert.equal(seen.size, 10)
+})
+
+for (const action of ['stop', 'pause'])
+	test(action + ' survives the first failed observation', (t) => {
+		const { start, playerRun, faults, host, live, writes } = lab(t)
+		const { active } = start()
+		faults.offline = true
+		assert.throws(() => playerRun({ action, revision: active.revision }))
+		faults.offline = false
+		for (let i = 0; i < 10; i++) host.tick()
+		assert.equal(live.playing, false)
+		assert.equal(writes.filter((w) => w.renew).length, 0)
+	})
+test('a renewal cannot replace a lease that expired during inspection', (t) => {
+	const { start, host, faults, writes, live } = lab(t)
+	let at = Date.now()
+	t.mock.method(Date, 'now', () => at)
+	t.mock.method(process.hrtime, 'bigint', () => BigInt(at) * 1000000n)
+	start()
+	faults.pending = true
+	const expires = writes[0].until
+	at = expires - 100
+	faults.onInspect = () => {
+		at += 300
+		delete faults.onInspect
+	}
+	host.tick()
+	assert.equal(live.playing, false)
+	assert.equal(writes.filter((w) => w.renew).length, 0)
+})
+test('an already stopped receiver at the unchanged fade level is restored', (t) => {
+	const { start, assignment, live, host } = lab(t)
+	const at = Date.now()
+	t.mock.method(Date, 'now', () => at)
+	assignment.policy.rules[0].expiresAt = at + 100
+	start()
+	assert.equal(live.volume, 0)
+	live.mode = 'STOPPED'
+	live.playing = false
+	host.tick()
+	assert.equal(live.volume, 12)
 })

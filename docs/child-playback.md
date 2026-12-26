@@ -104,3 +104,39 @@ To verify the actual production dependencies, build the Dockerfile locally and
 run the image with networking disabled, invoking node --test
 --test-concurrency=1 playback/\*.test.mjs and node
 playback/permission-contract.mjs inside the container.
+
+## Receiver pacing and pilot limits
+
+[Sonos streaming basics](https://docs.sonos.com/docs/streaming-basics) describes
+buffering, multiple GETs, HEAD, accurate Content-Length, and byte ranges on
+resume and seek.
+[Supported formats](https://docs.sonos.com/docs/supported-audio-formats) lists
+MP3 and AAC over HTTP. Neither page promises a particular buffer size or a
+maximum delay between bytes for a local AVTransport URI.
+
+All ranges on one active URI share 30 seconds of audio credit. Normally five
+seconds are reserved for seek and resume. Renewing a lease, opening another
+connection, pausing or jumping positions does not refill the allowance. Fresh
+playing position observations earn credit at playback speed, with one second of
+position quantization. Check the original lease at dispatch and in the receiver
+queue. At expiry or revocation discard pending reads. Keep attempting a verified
+Stop after an outage. Never stop an unverified group.
+
+The pilot measures MPEG Layer III frames and indexed, non-fragmented AAC in
+MP4/M4A/M4B. It needs one audio track, 32-bit chunk offsets, variable sample
+sizes, a regular sample clock and at most 12 MiB of movie metadata. Unsupported
+layouts fail closed. A large metadata fetch or unusual seek may time out. Ignore
+file-wide average bitrate, especially for speech and silence.
+
+Only explicit start, resume or advance can issue Play. A physical state change
+during a write cancels it. A new URI normally reports STOPPED before Play.
+Require readback of the requested start position. A physical Stop that leaves
+the same stopped state, URI and position is indistinguishable from setup. A lost
+Pause falls back to terminating our own session.
+
+Before enabling, independently review this revision. In a separately approved
+test measure startup, seek and pause/resume on the actual speaker, verify that
+it tolerates paced reads, and measure audible tail after LAN interruption. The
+60-second target assumes ordinary single-pass playback and truthful position
+reports. No connector can recall bytes already delivered or interrupt an
+unreachable receiver on demand.

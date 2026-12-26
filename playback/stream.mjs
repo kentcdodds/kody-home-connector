@@ -39,6 +39,7 @@ export function serveItem(service, peer, request) {
 		}
 		headers['Content-Length'] = String(end - start + 1)
 		headers['Content-Type'] = type
+		const cursor = {}
 		let at = start
 		const body =
 			request.method === 'HEAD'
@@ -48,16 +49,24 @@ export function serveItem(service, peer, request) {
 							async pull(controller) {
 								try {
 									const n = Math.min(65536, end - at + 1)
-									const data = await service.read(peer, ticket, at, n)
+									const data = await service.read(
+										peer,
+										ticket,
+										at,
+										n,
+										cursor,
+										request.signal,
+									)
 									if (
 										!(data instanceof Uint8Array) ||
-										data.length !== n ||
+										!data.length ||
+										data.length > n ||
 										request.signal.aborted
 									)
 										throw Error()
 									service.info(peer, ticket)
 									controller.enqueue(data)
-									at += n
+									at += data.length
 									if (at > end) controller.close()
 								} catch {
 									controller.error(new Error('Playback ended'))
