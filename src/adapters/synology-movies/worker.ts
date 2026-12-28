@@ -1,0 +1,237 @@
+import { parentPort, workerData } from 'node:worker_threads'
+import { networkInterfaces } from 'node:os'
+import { renameSync } from 'node:fs'
+import { readFile, writeFile, rm } from 'node:fs/promises'
+import {
+	createDecipheriv,
+	createPublicKey,
+	generateKeyPair,
+	privateDecrypt,
+} from 'node:crypto'
+import { promisify } from 'node:util'
+import { z } from 'zod'
+import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
+import { gateway } from './gateway.ts'
+import { library, type Binding } from './library.ts'
+import { defaultInterface, listen } from './tls.ts'
+
+const { path, sharedSecret } = workerData
+type State = {
+	key: string
+	binding?: Binding
+	authority?: string
+	enabled?: boolean
+}
+let state: State | undefined
+let listener: Awaited<ReturnType<typeof listen>> | undefined
+let service: ReturnType<typeof gateway> | undefined
+let host = ''
+type Job = { signal: AbortSignal; deadline: number }
+function check(job?: Job) {
+	if (!job) return
+	job.signal.throwIfAborted()
+	if (Date.now() >= job.deadline) throw Error()
+}
+async function save(next: State, job: Job) {
+	check(job)
+	const value = encryptSecret({
+		value: JSON.stringify(next),
+		sharedSecret,
+		missingSecretMessage: 'Storage unavailable',
+	})
+	try {
+		await writeFile(path + '.new', value, {
+			mode: 0o600,
+			flag: 'w',
+			signal: job.signal,
+		})
+		check(job)
+		renameSync(path + '.new', path)
+	} catch (error) {
+		await rm(path + '.new', { force: true })
+		throw error
+	}
+	state = next
+}
+async function stop() {
+	service = undefined
+	const old = listener
+	listener = undefined
+	if (old) {
+		old.server.closeAllConnections()
+		await new Promise<void>((resolve) => old.server.close(() => resolve()))
+	}
+}
+async function start(job?: Job, enable = false) {
+	check(job)
+	if (!state?.binding || !state.authority) throw Error()
+	const { binding, authority } = state
+	const iface = defaultInterface(await readFile('/proc/net/route', 'utf8'))
+	const address =
+		iface &&
+		networkInterfaces()[iface]?.find((i) => i.family === 'IPv4' && !i.internal)
+			?.address
+	if (!address || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address))
+		throw Error()
+	host = address
+	const next = gateway({
+		resolve: library(binding).resolve,
+		async redeem(ticket) {
+			const response = await fetch(authority, {
+				method: 'POST',
+				redirect: 'error',
+				signal: AbortSignal.timeout(2000),
+				headers: { 'x-home-album-read': ticket },
+			})
+			if (response.status >= 500) throw Error()
+			if (
+				response.status !== 200 ||
+				!response.headers.get('content-type')?.startsWith('application/json')
+			)
+				return null
+			return response.json()
+		},
+	})
+	check(job)
+	await stop()
+	check(job)
+	listener = await listen(host, next, 9443, job?.signal)
+	try {
+		check(job)
+		if (enable && job) await save({ ...state, enabled: true }, job)
+		service = next
+	} catch (error) {
+		await stop()
+		throw error
+	}
+}
+try {
+	const saved = await readFile(path, 'utf8')
+	if (saved.startsWith('enc:v1:'))
+		state = JSON.parse(decryptSecret(saved, sharedSecret) ?? 'null')
+	if (state?.enabled) await start()
+} catch {
+	/* Missing, unreadable or unavailable means disabled. */
+}
+
+async function command(action: string, args: Record<string, string>, job: Job) {
+	check(job)
+	if (action === 'disable') {
+		await stop()
+		await rm(path, { force: true })
+		state = undefined
+		return { enabled: false }
+	}
+	if (action === 'status')
+		return { prepared: !!state, bound: !!state?.binding, enabled: !!listener }
+	if (action === 'prepare' && !state) {
+		const { privateKey } = await promisify(generateKeyPair)('rsa', {
+			modulusLength: 3072,
+		})
+		await save(
+			{
+				key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+			},
+			job,
+		)
+	}
+	if (!state) throw Error()
+	if (action === 'prepare' || action === 'public_key')
+		return {
+			publicKey: createPublicKey(state.key)
+				.export({ type: 'spki', format: 'der' })
+				.toString('base64'),
+		}
+	if (action === 'bind') {
+		const [wrapped, iv, data, tag] = args
+			.envelope!.split('.')
+			.map((s) => Buffer.from(s, 'base64'))
+		const key = privateDecrypt({ key: state.key, oaepHash: 'sha256' }, wrapped!)
+		const decipher = createDecipheriv('aes-256-gcm', key, iv!)
+		decipher.setAuthTag(tag!)
+		const payload = JSON.parse(
+			Buffer.concat([decipher.update(data!), decipher.final()]).toString(),
+		)
+		const binding = z
+			.object({
+				sid: z.string().regex(/^[A-Za-z0-9._~-]+$/),
+				album: z.number().int().positive(),
+				share: z.string().min(1).max(512),
+			})
+			.parse(payload)
+		const authority = new URL(payload.authority)
+		if (
+			authority.protocol !== 'https:' ||
+			authority.username ||
+			authority.password ||
+			authority.search ||
+			authority.hash ||
+			authority.pathname !== '/api/v1/photos/redeem'
+		)
+			throw Error()
+		if (
+			state.binding &&
+			(state.binding.album !== binding.album ||
+				state.binding.share !== binding.share ||
+				state.authority !== authority.href)
+		)
+			throw Error()
+		await save({ ...state, binding, authority: authority.href }, job)
+		if (state.enabled) await start(job)
+		return { bound: true }
+	}
+	if (!state.binding) throw Error()
+	if (action === 'probe' || action === 'enable') {
+		const result = await library(
+			state.binding,
+			fetch,
+			Date.now,
+			job.signal,
+		).probe()
+		check(job)
+		if (action === 'probe') return result
+		await start(job, true)
+		return { enabled: true }
+	}
+	if (action === 'register' && listener && service) {
+		const current = listener
+		const { pin } = current
+		// An expired request must not spend its one-use grant.
+		check(job)
+		const keys = await service.register(args.ticket!)
+		// Tickets belong to the listener that issued them.
+		if (listener !== current) throw Error()
+		return { tickets: keys.map((key) => key && [host, pin, key].join(',')) }
+	}
+	throw Error()
+}
+let queue = Promise.resolve()
+const active = new Map<number, AbortController>()
+parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
+	if (cancel) {
+		active.get(id)?.abort()
+		return
+	}
+	const controller = new AbortController()
+	active.set(id, controller)
+	const timer = setTimeout(
+		() => controller.abort(),
+		Math.max(0, deadline - Date.now()),
+	)
+	const run = async () => {
+		try {
+			const value = await command(action, args, {
+				signal: controller.signal,
+				deadline,
+			})
+			parentPort!.postMessage({ id, value })
+		} catch {
+			parentPort!.postMessage({ id })
+		} finally {
+			clearTimeout(timer)
+			active.delete(id)
+		}
+	}
+	if (action === 'register') void run()
+	else queue = queue.then(run)
+})

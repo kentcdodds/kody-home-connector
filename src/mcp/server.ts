@@ -1,3 +1,4 @@
+import type { movies } from '../adapters/synology-movies/index.ts'
 import { clipUri, clipId } from '../adapters/sonos/clips.ts'
 import * as Sentry from '@sentry/node'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -122,6 +123,7 @@ export type HomeConnectorMcpServer = {
 
 export function createHomeConnectorMcpServer(input: {
 	config: HomeConnectorConfig
+	movies?: ReturnType<typeof movies>
 	state: HomeConnectorState
 	logger?: HomeConnectorLogger
 	runtimeConfig?: RuntimeConfigService
@@ -3797,6 +3799,47 @@ export function createHomeConnectorMcpServer(input: {
 		araknisSwitch,
 	})
 
+	if (input.movies) {
+		for (const [action, description] of Object.entries({
+			status: 'Read listener and pairing state.',
+			prepare: 'Create an encrypted setup key for a trusted Photos reader.',
+			public_key: 'Read the prepared public wrapping key.',
+			bind: 'Accept an encrypted read-only Photos binding from the trusted reader.',
+			probe:
+				'Check exact ranges and decode a bounded local sample without returning media.',
+			enable: 'Verify streaming and start the LAN listener.',
+			disable: 'Stop playback and delete the encrypted binding and setup key.',
+			register:
+				'Exchange a one-use authorization from the configured authority for LAN movie tickets.',
+		})) {
+			registerTool(
+				{
+					name: 'synology_movies_' + action,
+					title: 'Synology Photos movies ' + action,
+					description,
+					...buildToolInputSchema(
+						action === 'bind'
+							? { envelope: z.string().max(8192) }
+							: action === 'register'
+								? { ticket: z.string().regex(/^hr1_[a-f0-9]{64}$/) }
+								: {},
+					),
+				},
+				async (args) => {
+					const value = await input.movies!(action, args).catch(() => undefined)
+					return value
+						? {
+								content: [{ type: 'text', text: 'OK' }],
+								structuredContent: value,
+							}
+						: {
+								isError: true,
+								content: [{ type: 'text', text: 'Movies unavailable' }],
+							}
+				},
+			)
+		}
+	}
 	registerNasContainerHomeConnectorTools({
 		registerTool,
 		nasContainer,
