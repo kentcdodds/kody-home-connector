@@ -414,6 +414,37 @@ test('the probe reports why DSM refused, even after later reads succeed', async 
 			throw Object.assign(Error(), { dsm: 803 })
 		}),
 	).toMatchObject({ failed: 'picture', code: 803, deleted: true })
+	const vague = fixture()
+	let calls = 0
+	const unreadable = await albumProbe(
+		vague.binding,
+		{
+			...vague.api,
+			items: async () => (calls++ > 1 ? [] : [vague.item(11)]),
+		} as never,
+		'team',
+	)
+	expect(unreadable).toMatchObject({
+		failed: 'readable',
+		deleted: true,
+		detail: { incoming: 0, owned: 1, count: 1, matching: 1 },
+	})
+	expect(JSON.stringify(unreadable)).not.toMatch(/fixture|sample|Denver/)
+	const broken = fixture()
+	calls = 0
+	expect(
+		await albumProbe(
+			broken.binding,
+			{
+				...broken.api,
+				items: async () => (calls++ > 1 ? [] : [broken.item(11)]),
+				shapes: async () => {
+					throw Error()
+				},
+			} as never,
+			'team',
+		),
+	).toMatchObject({ failed: 'readable', deleted: true })
 	const slow = fixture()
 	const timedOut = await albumProbe(
 		slow.binding,

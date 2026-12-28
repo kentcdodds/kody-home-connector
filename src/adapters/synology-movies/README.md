@@ -80,11 +80,12 @@ call creates one temporary one-photo album, invites the paired share's owner as
 a private viewer, verifies membership, loads the picture, renames it and
 attempts cleanup. The second call uses the paired incoming album as its source.
 The non-boolean fields are `failed`, the first failed step, and an optional
-numeric DSM `code`. Stop on failure. A lost reply or failed cleanup can leave a
-temporary album starting with “Album probe”. Inspect it in Photos before any
-further attempt. Never delete the original photo. The probe checks that the
-original handle still matches after removing the membership, adding it back and
-deleting the album.
+numeric DSM `code`. When the new album can't be read, `detail` adds counts and
+field types for each way of asking, never identifiers or values. Stop on
+failure. A lost reply or failed cleanup can leave a temporary album starting
+with “Album probe”. Inspect it in Photos before any further attempt. Never
+delete the original photo. The probe checks that the original handle still
+matches after removing the membership, adding it back and deleting the album.
 
 Confirm on the installed DSM version that the paired session can create a normal
 album from each source, list its owner and creation time, enable private
