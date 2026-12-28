@@ -2,6 +2,7 @@ import { expect, test } from 'vitest'
 import { gateway } from './gateway.ts'
 import { library, opaque } from './library.ts'
 import { movies } from './index.ts'
+import { defaultInterface } from './tls.ts'
 import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
@@ -288,4 +289,20 @@ test('a probe tries later clips when the first cannot prove playback', async () 
 	}
 	await expect(library(binding, transport).probe()).rejects.toThrow()
 	expect(streamed).toEqual(['5', '6', '7'])
+})
+
+test('the listener follows the preferred default route', () => {
+	const row = (name: string, to: string, metric: number) =>
+		[name, to, '0101A8C0', '0003', 0, 0, metric, '00000000'].join('\t')
+	expect(
+		defaultInterface(
+			[
+				'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask',
+				row('backup0', '00000000', 200),
+				row('eth1', '0001A8C0', 0),
+				row('eth0', '00000000', 100),
+			].join('\n'),
+		),
+	).toBe('eth0')
+	expect(defaultInterface('')).toBeUndefined()
 })

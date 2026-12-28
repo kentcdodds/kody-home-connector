@@ -29,7 +29,7 @@ export function movies(config: HomeConnectorConfig) {
 	}
 	if (config.sharedSecret && existsSync(path)) start()
 	return async (action: string, args: Record<string, unknown>) => {
-		if (!worker && action === 'status')
+		if (!worker && action === 'status' && !existsSync(path))
 			return { prepared: false, bound: false, enabled: false }
 		if (!worker && action !== 'prepare' && !existsSync(path)) return
 		if (!config.sharedSecret || pending.size >= 32) return
@@ -37,7 +37,13 @@ export function movies(config: HomeConnectorConfig) {
 		return new Promise<Record<string, unknown> | undefined>((resolve) => {
 			const id = ++serial
 			const child = worker!
-			const timeout = action === 'register' ? 2400 : 30000
+			// Setup may read and decode several clips from a slow NAS.
+			const timeout =
+				action === 'register'
+					? 2400
+					: action === 'probe' || action === 'enable'
+						? 60000
+						: 30000
 			// Leave time to close a provisional listener and deliver the reply.
 			const deadline = Date.now() + timeout - 100
 			const timer = setTimeout(() => {

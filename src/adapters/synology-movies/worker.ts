@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
 import { gateway } from './gateway.ts'
 import { library, type Binding } from './library.ts'
-import { listen } from './tls.ts'
+import { defaultInterface, listen } from './tls.ts'
 
 const { path, sharedSecret } = workerData
 type State = {
@@ -66,11 +66,7 @@ async function start(job?: Job, enable = false) {
 	check(job)
 	if (!state?.binding || !state.authority) throw Error()
 	const { binding, authority } = state
-	const routes = await readFile('/proc/net/route', 'utf8')
-	const iface = routes
-		.split('\n')
-		.find((line) => line.split(/\s+/)[1] === '00000000')
-		?.split(/\s+/)[0]
+	const iface = defaultInterface(await readFile('/proc/net/route', 'utf8'))
 	const address =
 		iface &&
 		networkInterfaces()[iface]?.find((i) => i.family === 'IPv4' && !i.internal)
@@ -198,8 +194,13 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { enabled: true }
 	}
 	if (action === 'register' && listener && service) {
-		const { pin } = listener
+		const current = listener
+		const { pin } = current
+		// An expired request must not spend its one-use grant.
+		check(job)
 		const keys = await service.register(args.ticket!)
+		// Tickets belong to the listener that issued them.
+		if (listener !== current) throw Error()
 		return { tickets: keys.map((key) => key && [host, pin, key].join(',')) }
 	}
 	throw Error()

@@ -6,6 +6,15 @@ import { isIPv4 } from 'node:net'
 import { once } from 'node:events'
 import type { gateway } from './gateway.ts'
 
+// Linux uses the default route with the lowest metric.
+export function defaultInterface(routes: string) {
+	return routes
+		.split('\n')
+		.map((line) => line.trim().split(/\s+/))
+		.filter((route) => route[1] === '00000000' && route.length > 6)
+		.sort((a, b) => Number(a[6]) - Number(b[6]))[0]?.[0]
+}
+
 export async function identity(host: string, signal?: AbortSignal) {
 	if (!isIPv4(host)) throw Error()
 	const { stdout } = await promisify(execFile)(
@@ -96,7 +105,7 @@ export async function listen(
 		},
 	)
 	server.maxConnections = 32
-	server.setTimeout(15000)
+	server.setTimeout(30000)
 	server.listen(port, host)
 	await once(server, 'listening')
 	return { server, pin }
