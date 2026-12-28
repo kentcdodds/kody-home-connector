@@ -43,4 +43,7 @@ An active read after 15 seconds triggers one asynchronous `extend` exchange. An
 outage cannot extend a lease, and an explicit denial ends it. Reauthorize on
 expiry. Only four still reads reach DSM concurrently. A per-listener cache
 retains at most 64 entries and 24 MB of cleaned bytes for ten seconds, checking
-the grant even on hits. The viewer chooses the next positions to preload.
+the grant even on hits. DSM shares are checked on every uncached read, so a
+removed share can still answer from that cache for up to ten seconds. A position
+beyond the end of a shortened album returns 204 and keeps the lease. The viewer
+chooses the next positions to preload.

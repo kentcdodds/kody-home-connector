@@ -58,6 +58,8 @@ export function stills(
 		lease.checkAt = deadline
 		try {
 			const g = await redeem(lease.next)
+			// The share disappeared while this exchange was in flight.
+			if (lease.until !== deadline) return
 			if (
 				!g ||
 				g.kind !== 'extend' ||

@@ -9,6 +9,8 @@ import type { Movie } from './gateway.ts'
 // accept a destination from a client. Keep credentials on loopback.
 const endpoint = 'http://127.0.0.1:5000/webapi/entry.cgi'
 export class MissingShare extends Error {}
+// The share still exists, but became shorter than the position in a lease.
+class PastEnd extends Error {}
 export type Binding = { sid: string; album: number; share: string }
 type Share = {
 	id: number
@@ -120,8 +122,8 @@ export function library(
 		const share = eligible.find(
 			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,
 		)
-		if (!team && (!share || offset >= share.item_count))
-			throw new MissingShare()
+		if (!team && !share) throw new MissingShare()
+		if (share && offset >= share.item_count) throw new PastEnd()
 		return { team, passphrase: share?.passphrase ?? '' }
 	}
 	async function items(
@@ -150,12 +152,13 @@ export function library(
 		return { items, team, passphrase }
 	}
 	async function photo(album: string, offset: number) {
-		const {
-			items: [item],
-			team,
-			passphrase,
-		} = await items(album, offset, 1, true)
-		if (!item) throw Error()
+		const found = await items(album, offset, 1, true).catch((error) => {
+			if (error instanceof PastEnd) return null
+			throw error
+		})
+		const item = found?.items[0]
+		if (!found || !item) return null
+		const { team, passphrase } = found
 		const thumb = item.additional?.thumbnail
 		if (
 			!['photo', 'live'].includes(item.type) ||

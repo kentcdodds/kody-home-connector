@@ -140,6 +140,7 @@ test('share selection, XL cleanup, wall clock, coarse place and no video bytes',
 	expect(frame?.bytes.includes(77)).toBe(false)
 	type = 'video'
 	expect(await reader.photo(album, 1)).toBeNull()
+	expect(await reader.photo(album, 2)).toBeNull()
 	shared = false
 	await expect(reader.photo(album, 0)).rejects.toThrow()
 	expect(downloads).toBe(1)
@@ -176,5 +177,39 @@ test('one renewal across lanes and share removal invalidates cached positions', 
 	now = 45001
 	expect((await get(0)).status).toBe(200)
 	expect((await get(3)).status).toBe(403)
+	expect((await get(0)).status).toBe(403)
+})
+
+test('a renewal in flight cannot restore a removed share', async () => {
+	let now = 0
+	let finish = () => {}
+	const service = gateway({
+		now: () => now,
+		async resolve() {
+			throw Error()
+		},
+		async redeem(ticket) {
+			const first = ticket === proof
+			if (!first) await new Promise<void>((resolve) => (finish = resolve))
+			return {
+				kind: first ? 'stills' : 'extend',
+				album,
+				count: 5,
+				until: now + 45000,
+				next: 'hr1_' + '1'.repeat(64),
+			}
+		},
+		async photo(_, position) {
+			if (position === 3) throw new MissingShare()
+			return { bytes: new Uint8Array(8), headers: {} }
+		},
+	})
+	const [key] = await service.register(proof)
+	const get = (i: number) => service.request(request(key!, String(i)))
+	now = 16000
+	expect((await get(0)).status).toBe(200)
+	expect((await get(3)).status).toBe(403)
+	finish()
+	await new Promise((resolve) => setImmediate(resolve))
 	expect((await get(0)).status).toBe(403)
 })
