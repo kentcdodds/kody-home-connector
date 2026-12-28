@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { clean } from './jpeg.ts'
 import { captionPlace } from './caption-place.ts'
-import { everyAlbum, dsmCode } from './album-api.ts'
+import { everyAlbum, dsmCode, isStill } from './album-api.ts'
 import type { Geography } from './place.ts'
 import type { Movie } from './gateway.ts'
 
@@ -208,7 +208,6 @@ export function library(
 		const { team, passphrase, own } = await select(album, offset)
 		const items = await list<Item>(
 			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
-			// Version 7 gives Shared Space members of an owned album another type.
 			team || own ? '1' : '7',
 			{
 				limit: String(limit),
@@ -253,7 +252,7 @@ export function library(
 		const { team } = found
 		const thumb = item.additional?.thumbnail
 		if (
-			!['photo', 'live'].includes(item.type) ||
+			!isStill(item.type) ||
 			!thumb ||
 			!Number.isSafeInteger(thumb.unit_id) ||
 			thumb.unit_id < 1 ||

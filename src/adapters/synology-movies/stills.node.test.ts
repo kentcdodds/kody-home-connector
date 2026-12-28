@@ -142,12 +142,14 @@ test('share selection, XL cleanup, wall clock, coarse place and no video bytes',
 		'X-Photo-Time': '00:00',
 	})
 	expect(frame?.bytes.includes(77)).toBe(false)
+	type = 'motion_photo'
+	expect(await reader.photo(album, 0)).toEqual(frame)
 	type = 'video'
 	expect(await reader.photo(album, 1)).toBeNull()
 	expect(await reader.photo(album, 2)).toBeNull()
 	shared = false
 	await expect(reader.photo(album, 0)).rejects.toThrow()
-	expect(downloads).toBe(1)
+	expect(downloads).toBe(2)
 })
 
 test('one renewal across lanes and share removal invalidates cached positions', async () => {
