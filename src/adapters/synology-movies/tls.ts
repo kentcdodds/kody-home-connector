@@ -62,7 +62,8 @@ export async function listen(
 ) {
 	const { key, cert, pin } = await identity(host, signal)
 	signal?.throwIfAborted()
-	let active = 0
+	// Separate limits, so photo preloading cannot refuse a playing movie.
+	const active = { photo: 0, movie: 0 }
 	const server = createServer(
 		{
 			key,
@@ -74,20 +75,27 @@ export async function listen(
 			maxHeaderSize: 2048,
 		},
 		async (req, res) => {
+			const kind = req.url === '/photo' ? 'photo' : 'movie'
 			if (
-				active >= 12 ||
+				active[kind] >= 12 ||
+				(req.url === '/photo' &&
+					host !== '127.0.0.1' &&
+					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
+						req.socket.remoteAddress ?? '',
+					)) ||
 				req.headers['transfer-encoding'] ||
 				(req.headers['content-length'] ?? '0') !== '0' ||
 				!(
 					((req.url === '/open' || req.url === '/renew') &&
 						req.method === 'POST') ||
-					(req.url === '/range' && req.method === 'GET')
+					((req.url === '/range' || req.url === '/photo') &&
+						req.method === 'GET')
 				)
 			) {
 				res.writeHead(403, { Connection: 'close' }).end()
 				return
 			}
-			active++
+			active[kind]++
 			try {
 				const response = await serve.request(
 					new Request('https://localhost' + req.url, {
@@ -100,7 +108,7 @@ export async function listen(
 			} catch {
 				res.destroy()
 			} finally {
-				active--
+				active[kind]--
 			}
 		},
 	)

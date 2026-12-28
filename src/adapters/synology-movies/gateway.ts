@@ -1,3 +1,5 @@
+import { stills, type StillGrant } from './stills.ts'
+import type { library } from './library.ts'
 import { randomBytes, createHash } from 'node:crypto'
 
 export type Page = {
@@ -29,9 +31,11 @@ const empty = (status: number) => new Response(null, { status, headers })
 export function gateway({
 	redeem,
 	resolve,
+	photo,
 	now = Date.now,
 }: {
-	redeem: (ticket: string) => Promise<Page | null>
+	redeem: (ticket: string) => Promise<Page | StillGrant | null>
+	photo?: ReturnType<typeof library>['photo']
 	resolve: (
 		album: string,
 		offset: number,
@@ -39,6 +43,10 @@ export function gateway({
 	) => Promise<Movie>
 	now?: () => number
 }) {
+	const photos = stills(photo, now, async (ticket) => {
+		const result = await redeem(ticket)
+		return result?.kind === 'extend' ? result : null
+	})
 	const tickets = new Map<
 		string,
 		{ page: Lease; index: number; deadline: number }
@@ -96,6 +104,11 @@ export function gateway({
 		if (!/^hr1_[a-f0-9]{64}$/.test(ticket) || tickets.size >= 4096)
 			throw Error()
 		const grant = await redeem(ticket)
+		if (grant?.kind === 'stills') {
+			const token = key()
+			photos.register(digest(token), grant)
+			return [token]
+		}
 		if (
 			!grant ||
 			grant.kind !== 'movie' ||
@@ -126,6 +139,19 @@ export function gateway({
 		const { pathname, search } = new URL(req.url)
 		if (search) return empty(403)
 		try {
+			if (pathname === '/photo' && req.method === 'GET') {
+				const frame = await photos.get(id, req.headers.get('x-position') ?? '')
+				if (frame === undefined) return empty(403)
+				if (frame === null) return empty(204)
+				return new Response(Buffer.from(frame.bytes), {
+					headers: {
+						...headers,
+						...frame.headers,
+						'Content-Type': 'image/jpeg',
+						'Content-Length': String(frame.bytes.length),
+					},
+				})
+			}
 			if (pathname === '/open' && req.method === 'POST') {
 				const grant = tickets.get(id)
 				tickets.delete(id)

@@ -26,3 +26,28 @@ KiB. While paused, send POST /renew with the playback bearer every 40 seconds
 and again before resuming. Require 204 to continue. Restart or rebinding clears
 outstanding leases. Use `synology_movies_disable` to close the listener and
 delete the local pairing.
+
+## Still photo leases
+
+An enabled listener also recognizes a separate one-use `stills` grant on the
+same registration channel. Registration returns one address, pin and bearer.
+Send GET /photo using that bearer and an X-Position header: a zero-based integer
+without leading zeros, less than the grant count. The authority selects one
+opaque album and count. Movie and still tokens are disjoint. Successful reads
+return metadata-stripped XL (or medium) JPEGs, optional camera day/time and
+percent-encoded coarse place. Videos and unavailable thumbnails return 204.
+Geographic lookup uses the bundled public USGS GNIS populated places, without
+names that describe a school, housing development or other single site, and
+National Park Service Land Resources Division boundaries offline. Shared Space
+requests never ask for GPS or addresses.
+
+A lease lasts at most 45 seconds. An active read after 15 seconds triggers one
+asynchronous `extend` exchange. An outage cannot extend a lease, and an explicit
+denial ends it. Reauthorize on expiry. Only four still reads reach DSM
+concurrently. A per-listener cache retains at most 64 entries and 24 MB of
+cleaned bytes for ten seconds, checking the grant even on hits. DSM shares are
+checked on every uncached read, so a removed share can still answer from that
+cache for up to ten seconds. A position beyond the end of a shortened album
+keeps the lease and returns 204 once a new read checks the length. A cached
+photo can still answer until then. The viewer chooses the next positions to
+preload.

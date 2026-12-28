@@ -1,10 +1,18 @@
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { clean } from './jpeg.ts'
+import { captionPlace } from './caption-place.ts'
+import type { Geography } from './place.ts'
 import type { Movie } from './gateway.ts'
 
 // The connector runs in the NAS host network. Never follow DSM redirects or
 // accept a destination from a client. Keep credentials on loopback.
 const endpoint = 'http://127.0.0.1:5000/webapi/entry.cgi'
+export class MissingShare extends Error {}
+// The pairing itself is gone, so no album on this listener may be served.
+export class MissingPairing extends MissingShare {}
+// The share still exists, but became shorter than the position in a lease.
+class PastEnd extends Error {}
 export type Binding = { sid: string; album: number; share: string }
 type Share = {
 	id: number
@@ -13,10 +21,17 @@ type Share = {
 	passphrase: string
 }
 type Item = {
+	time?: number
 	type: string
 	id: number
-	additional?: {
-		thumbnail?: { unit_id: number; cache_key: string; m: string; sm: string }
+	additional?: Geography & {
+		thumbnail?: {
+			unit_id: number
+			cache_key: string
+			m: string
+			sm: string
+			xl?: string
+		}
 		video_convert?: { quality: string }[]
 	}
 }
@@ -69,7 +84,7 @@ export function library(
 		return data.data.list as T[]
 	}
 	const teamAlbum = opaque('home.team.v1', binding.album, binding.share)
-	async function browse(album: string, offset: number, limit: number) {
+	async function select(album: string, offset: number) {
 		const shares = await list<Share>('SYNO.Foto.Browse.Album', '4', {
 			offset: '0',
 			limit: '1000',
@@ -104,26 +119,121 @@ export function library(
 				(s) => s.id === binding.album && s.passphrase === binding.share,
 			)
 		)
-			throw Error()
+			throw new MissingPairing()
 		const team = album === teamAlbum
 		const share = eligible.find(
 			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,
 		)
-		if (!team && (!share || offset >= share.item_count)) throw Error()
-		const passphrase = share?.passphrase ?? ''
+		if (!team && !share) throw new MissingShare()
+		if (share && offset >= share.item_count) throw new PastEnd()
+		return { team, passphrase: share?.passphrase ?? '' }
+	}
+	async function items(
+		album: string,
+		offset: number,
+		limit: number,
+		still: boolean,
+	) {
+		const { team, passphrase } = await select(album, offset)
 		const items = await list<Item>(
 			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
 			team ? '1' : '7',
 			{
 				limit: String(limit),
 				offset: String(offset),
-				additional: '["thumbnail","video_meta","video_convert"]',
+				additional: still
+					? team
+						? '["thumbnail"]'
+						: '["thumbnail","address","gps"]'
+					: '["thumbnail","video_meta","video_convert"]',
 				...(team
 					? { sort_by: '"takentime"', sort_direction: '"desc"' }
 					: { passphrase: JSON.stringify(passphrase) }),
 			},
 		)
-		return items.map((item) => {
+		return { items, team, passphrase }
+	}
+	async function photo(album: string, offset: number) {
+		const found = await items(album, offset, 1, true).catch((error) => {
+			if (error instanceof PastEnd) return null
+			throw error
+		})
+		const item = found?.items[0]
+		if (!found || !item) return null
+		const { team, passphrase } = found
+		const thumb = item.additional?.thumbnail
+		if (
+			!['photo', 'live'].includes(item.type) ||
+			!thumb ||
+			!Number.isSafeInteger(thumb.unit_id) ||
+			thumb.unit_id < 1 ||
+			typeof thumb.cache_key !== 'string' ||
+			!thumb.cache_key ||
+			thumb.cache_key.length > 512 ||
+			(thumb.xl !== 'ready' && thumb.m !== 'ready')
+		)
+			return null
+		const response = await transport(endpoint, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.timeout(4500),
+			headers: { Cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: new URLSearchParams({
+				api: team ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail',
+				method: 'get',
+				version: '2',
+				id: String(thumb.unit_id),
+				type: 'unit',
+				size: thumb.xl === 'ready' ? 'xl' : 'm',
+				cache_key: thumb.cache_key,
+				...(!team && { passphrase }),
+			}).toString(),
+		})
+		if (
+			response.status !== 200 ||
+			response.redirected ||
+			!response.body ||
+			!/^image\/jpeg(;|$)/i.test(response.headers.get('content-type') ?? '')
+		) {
+			await response.body?.cancel()
+			throw Error()
+		}
+		const chunks: Buffer[] = []
+		let length = 0
+		for await (const chunk of chunksOf(response.body)) {
+			length += chunk.length
+			if (length > 6000000) throw Error()
+			chunks.push(Buffer.from(chunk))
+		}
+		const bytes = clean(Buffer.concat(chunks))
+		const time = typeof item.time === 'number' ? item.time * 1000 : NaN
+		const date =
+			time > -2208988800000 && time <= now() + 86400000 && time !== 0
+				? new Date(time).toISOString()
+				: null
+		const place = team ? null : captionPlace(item.additional)
+		return {
+			bytes,
+			headers: {
+				...(date && {
+					'X-Photo-Day': date.slice(0, 10),
+					'X-Photo-Time': date.slice(11, 16),
+				}),
+				...(place &&
+					place.length <= 120 &&
+					!/[\p{C}<>]/u.test(place) && {
+						'X-Photo-Place': encodeURIComponent(place),
+					}),
+			},
+		}
+	}
+	async function browse(album: string, offset: number, limit: number) {
+		const {
+			items: rows,
+			team,
+			passphrase,
+		} = await items(album, offset, limit, false)
+		return rows.map((item) => {
 			const thumb = item?.additional?.thumbnail
 			if (
 				item?.type !== 'video' ||
@@ -263,7 +373,7 @@ export function library(
 		}
 		throw Error()
 	}
-	return { resolve, probe }
+	return { resolve, probe, photo }
 }
 export async function decode(bytes: Buffer, signal?: AbortSignal) {
 	signal?.throwIfAborted()
