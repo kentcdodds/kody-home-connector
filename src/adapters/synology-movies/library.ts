@@ -242,7 +242,7 @@ export function library(
 			]
 		return [{ space: 'SYNO.Foto', scope: { passphrase: from.passphrase } }]
 	}
-	async function photo(album: string, offset: number) {
+	async function photo(album: string, offset: number, videoStill = false) {
 		const found = await items(album, offset, 1, true).catch((error) => {
 			if (error instanceof PastEnd) return null
 			throw error
@@ -252,7 +252,10 @@ export function library(
 		const { team } = found
 		const thumb = item.additional?.thumbnail
 		if (
-			!isStill(item.type) ||
+			!(
+				isStill(item.type) ||
+				(videoStill && item.type === 'video' && thumb?.xl === 'ready')
+			) ||
 			!thumb ||
 			!Number.isSafeInteger(thumb.unit_id) ||
 			thumb.unit_id < 1 ||

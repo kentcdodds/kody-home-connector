@@ -140,7 +140,11 @@ export function gateway({
 		if (search) return empty(403)
 		try {
 			if (pathname === '/photo' && req.method === 'GET') {
-				const frame = await photos.get(id, req.headers.get('x-position') ?? '')
+				const frame = await photos.get(
+					id,
+					req.headers.get('x-position') ?? '',
+					req.headers.get('x-video-still') === '1',
+				)
 				if (frame === undefined) return empty(403)
 				if (frame === null) return empty(204)
 				return new Response(Buffer.from(frame.bytes), {

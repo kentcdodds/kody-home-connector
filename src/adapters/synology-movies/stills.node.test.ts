@@ -34,7 +34,8 @@ test('single-purpose position grants, read coalescing, offline deadline and deni
 			if (denied) return null
 			throw Error()
 		},
-		async photo() {
+		async photo(_, position, videoStill) {
+			if (position === 2 && !videoStill) return null
 			reads++
 			return { bytes: new Uint8Array(600000), headers: {} }
 		},
@@ -51,6 +52,11 @@ test('single-purpose position grants, read coalescing, offline deadline and deni
 	await Promise.all([get(), get(), get()])
 	expect((await get()).status).toBe(200)
 	expect(reads).toBe(1)
+	const still = request(key!, '2')
+	still.headers.set('x-video-still', '1')
+	expect((await service.request(request(key!, '2'))).status).toBe(204)
+	expect((await service.request(still)).status).toBe(200)
+	expect((await service.request(request(key!, '2'))).status).toBe(204)
 	now = 16000
 	expect((await get()).status).toBe(200)
 	now = 44999
@@ -146,10 +152,11 @@ test('share selection, XL cleanup, wall clock, coarse place and no video bytes',
 	expect(await reader.photo(album, 0)).toEqual(frame)
 	type = 'video'
 	expect(await reader.photo(album, 1)).toBeNull()
+	expect(await reader.photo(album, 1, true)).toEqual(frame)
 	expect(await reader.photo(album, 2)).toBeNull()
 	shared = false
 	await expect(reader.photo(album, 0)).rejects.toThrow()
-	expect(downloads).toBe(2)
+	expect(downloads).toBe(3)
 })
 
 test('one renewal across lanes and share removal invalidates cached positions', async () => {
