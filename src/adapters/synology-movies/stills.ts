@@ -95,9 +95,9 @@ export function stills(
 		for (const key of cache.keys())
 			if (!album || key.startsWith(album + ':')) drop(key)
 	}
-	function load(lease: Lease, position: number) {
+	function load(lease: Lease, position: number, videoStill: boolean) {
 		const { album } = lease
-		const key = album + ':' + position
+		const key = album + ':' + position + (videoStill ? ':still' : '')
 		const hit = cache.get(key)
 		if (hit && hit.until > now()) return Promise.resolve(hit.frame)
 		const started = pending.get(key)
@@ -112,7 +112,7 @@ export function stills(
 		const wanted = () => [...holders].some((held) => held.until > now())
 		const result = run(() => {
 			if (!wanted()) throw Error()
-			return read(album, position)
+			return read(album, position, videoStill)
 		})
 			.then((frame) => {
 				if (now() >= until || !wanted()) return frame
@@ -132,7 +132,7 @@ export function stills(
 		pending.set(key, { result, holders })
 		return result
 	}
-	async function get(id: string, raw: string) {
+	async function get(id: string, raw: string, videoStill: boolean) {
 		const lease = leases.get(id)
 		if (
 			!lease ||
@@ -143,7 +143,7 @@ export function stills(
 			return undefined
 		if (now() >= lease.checkAt) void renew(lease)
 		try {
-			const frame = await load(lease, Number(raw))
+			const frame = await load(lease, Number(raw), videoStill)
 			return now() < lease.until ? frame : undefined
 		} catch (error) {
 			if (!(error instanceof MissingShare)) throw error
