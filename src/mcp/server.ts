@@ -1,3 +1,7 @@
+import type {
+	createGoogleTv,
+	Request as GoogleTvRequest,
+} from '../adapters/google-tv/index.ts'
 import type { movies } from '../adapters/synology-movies/index.ts'
 import { clipUri, clipId } from '../adapters/sonos/clips.ts'
 import * as Sentry from '@sentry/node'
@@ -144,6 +148,7 @@ export function createHomeConnectorMcpServer(input: {
 	pjlink: ReturnType<typeof createPjlinkAdapter>
 	bluray: ReturnType<typeof createSonyBlurayAdapter>
 	nasContainer: ReturnType<typeof createNasContainerAdapter>
+	googleTv?: Awaited<ReturnType<typeof createGoogleTv>>
 	roku?: ReturnType<typeof createRokuAdapter>
 	globalCache?: ReturnType<typeof createGlobalCacheAdapter>
 }): HomeConnectorMcpServer {
@@ -1478,6 +1483,55 @@ export function createHomeConnectorMcpServer(input: {
 		},
 	)
 
+	const googleTvSchema = buildToolInputSchema({
+		action: z.enum(['discover', 'status', 'pair', 'finish', 'forget', 'send']),
+		tv: z.string().uuid().optional(),
+		device: z
+			.string()
+			.regex(/^[a-f0-9]{64}$/)
+			.optional(),
+		nonce: z.string().uuid().optional(),
+		expires: z.number().int().positive().optional(),
+		key: z.string().max(32).optional(),
+		phase: z.enum(['down', 'keep', 'up']).optional(),
+		hold: z
+			.string()
+			.regex(/^[a-z0-9]{12,32}$/)
+			.optional(),
+		sealed: z
+			.object({
+				box: z.string().max(384),
+				iv: z.string().max(24),
+				data: z.string().max(12288),
+			})
+			.optional(),
+	})
+	registerTool(
+		{
+			name: 'google_tv_remote',
+			title: 'Google TV remote',
+			description:
+				'Discover Google TVs, pair by on-screen code, check status, forget pairings, and send remote keys, power, volume, text and HTTPS links to paired TVs.',
+			inputSchema: markSecretInputFields(googleTvSchema.inputSchema, [
+				'sealed',
+			]) as Record<string, unknown>,
+			sdkInputSchema: googleTvSchema.sdkInputSchema,
+		},
+		async (args) => {
+			const result = (await input.googleTv?.run(args as GoogleTvRequest)) ?? {
+				sent: false,
+			}
+			return {
+				content: [
+					{
+						type: 'text',
+						text: result.sent === false ? 'Not sent.' : 'Google TV remote.',
+					},
+				],
+				structuredContent: result,
+			}
+		},
+	)
 	registerTool(
 		{
 			name: 'roku_list_devices',
