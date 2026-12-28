@@ -36,10 +36,10 @@ without leading zeros, less than the grant count. The authority selects one
 opaque album and count. Movie and still tokens are disjoint. Successful reads
 return metadata-stripped XL (or medium) JPEGs, optional camera day/time and
 percent-encoded coarse place. Videos and unavailable thumbnails return 204.
-Geographic lookup uses the bundled public USGS GNIS populated places that match
-a Census Bureau place or county subdivision, and National Park Service Land
-Resources Division boundaries offline. Shared Space requests never ask for GPS
-or addresses.
+Geographic lookup uses the bundled public USGS GNIS populated places, without
+names that describe a school, housing development or other single site, and
+National Park Service Land Resources Division boundaries offline. Shared Space
+requests never ask for GPS or addresses.
 
 A lease lasts at most 45 seconds. An active read after 15 seconds triggers one
 asynchronous `extend` exchange. An outage cannot extend a lease, and an explicit

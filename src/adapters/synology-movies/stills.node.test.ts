@@ -289,11 +289,17 @@ test('fill bytes before JPEG markers are allowed', () => {
 	const padded = Uint8Array.from([255, 216, 255, 255, ...body, 255, 217])
 	expect(clean(padded)).toEqual(clean(plain))
 })
-test('offline places are localities, never schools or developments', () => {
+test('offline places keep small localities and leave out single sites', () => {
 	const place = captionPlace({
 		gps: { latitude: 43.158, longitude: -71.406 },
 		address: { state: 'New Hampshire' },
 	})
 	expect(place).not.toMatch(/school/i)
 	expect(place).toMatch(/New Hampshire$/)
+	expect(
+		captionPlace({
+			gps: { latitude: 40.40329, longitude: -111.60242 },
+			address: { state: 'Utah', county: 'Utah County' },
+		}),
+	).toBe('Aspen Grove, Utah')
 })
