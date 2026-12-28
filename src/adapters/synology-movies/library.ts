@@ -57,11 +57,12 @@ export function library(
 	signal?: AbortSignal,
 ) {
 	const Cookie = 'id=' + binding.sid
-	async function list<T>(
+	async function query(
 		api: string,
 		version: string,
+		method: string,
 		fields: Record<string, string>,
-	) {
+	): Promise<Record<string, unknown>> {
 		const r = await transport(endpoint, {
 			method: 'POST',
 			redirect: 'error',
@@ -72,7 +73,7 @@ export function library(
 			body: new URLSearchParams({
 				api,
 				version,
-				method: 'list',
+				method,
 				...fields,
 			}).toString(),
 		})
@@ -85,13 +86,31 @@ export function library(
 			chunks.push(Buffer.from(chunk))
 		}
 		const data = JSON.parse(Buffer.concat(chunks).toString())
-		if (
-			data.success !== true ||
-			!Array.isArray(data.data?.list) ||
-			data.data.list.length > Number(fields.limit)
-		)
+		if (data.success !== true || !data.data) throw Error()
+		return data.data
+	}
+	async function list<T>(
+		api: string,
+		version: string,
+		fields: Record<string, string>,
+	) {
+		const { list: rows } = await query(api, version, 'list', fields)
+		if (!Array.isArray(rows) || rows.length > Number(fields.limit))
 			throw Error()
-		return data.data.list as T[]
+		return rows as T[]
+	}
+	let account: Promise<number> | undefined
+	function me() {
+		account ??= query('SYNO.Foto.UserInfo', '1', 'me', {})
+			.then(({ id }) => {
+				if (!Number.isSafeInteger(id) || Number(id) < 1) throw Error()
+				return Number(id)
+			})
+			.catch((error) => {
+				account = undefined
+				throw error
+			})
+		return account
 	}
 	const teamAlbum = opaque('home.team.v1', binding.album, binding.share)
 	async function select(album: string, offset: number) {
@@ -102,9 +121,13 @@ export function library(
 				category: '"normal_share_with_me"',
 			}),
 		)
+		const team = album === teamAlbum
+		// DSM also lists albums we share out as incoming. They are read as owned.
+		const mine = team ? undefined : await me()
 		const valid = shares.filter(
 			(s) =>
 				s &&
+				(team || s.owner_user_id !== mine) &&
 				Number.isSafeInteger(s.id) &&
 				s.id > 0 &&
 				typeof s.passphrase === 'string' &&
@@ -132,7 +155,6 @@ export function library(
 			)
 		)
 			throw new MissingPairing()
-		const team = album === teamAlbum
 		const own = new Map<Share, number>()
 		const recipient = eligible.find(
 			(a) => a.id === binding.album,
@@ -186,7 +208,8 @@ export function library(
 		const { team, passphrase, own } = await select(album, offset)
 		const items = await list<Item>(
 			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
-			team ? '1' : '7',
+			// Version 7 gives Shared Space members of an owned album another type.
+			team || own ? '1' : '7',
 			{
 				limit: String(limit),
 				offset: String(offset),

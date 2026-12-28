@@ -68,18 +68,22 @@ function fixture() {
 										value('offset') + value('limit'),
 									)
 								: paired
-									? [frame]
+									? // DSM lists albums we share out here too.
+										[frame, ...(exists && row.shared ? [row] : [])]
 									: [],
 					})
 				reads.push(value('offset'))
 				// DSM refuses to read an owned album by its own share.
 				if (row.passphrase && value('passphrase') === row.passphrase)
 					return Response.json({ success: false, error: { code: 120 } })
+				const owned = value('album_id') === row.id
+				if (owned && form.get('version') !== '1')
+					return ok({ list: members.map((id) => ({ ...item(id), type: '' })) })
 				return ok({
-					list: (value('album_id') === row.id
-						? members.map(item)
-						: source
-					).slice(value('offset'), value('offset') + value('limit')),
+					list: (owned ? members.map(item) : source).slice(
+						value('offset'),
+						value('offset') + value('limit'),
+					),
 				})
 			}
 			writes.push(api + '.' + method)
@@ -289,7 +293,9 @@ for (const source of ['team', 'incoming'] as const) {
 				expect(result.originalPresent && result.deleted).toBe(true)
 				if (!lost)
 					expect(
-						Object.values(result).every((v) => v === true || v === 'none'),
+						Object.entries(result).every(
+							([k, v]) => k === 'detail' || v === true || v === 'none',
+						),
 					).toBe(true)
 			}
 		},
@@ -427,7 +433,7 @@ test('the probe reports why DSM refused, even after later reads succeed', async 
 	expect(unreadable).toMatchObject({
 		failed: 'readable',
 		deleted: true,
-		detail: { incoming: 0, owned: 1, count: 1, matching: 1 },
+		detail: { incoming: 1, owned: 1, count: 1, matching: 2 },
 	})
 	expect(JSON.stringify(unreadable)).not.toMatch(/fixture|sample|Denver/)
 	const broken = fixture()
