@@ -189,7 +189,9 @@ test('one renewal across lanes and share removal invalidates cached positions', 
 	expect(exchanges).toBe(2)
 	now = 45001
 	expect((await get(0)).status).toBe(200)
-	expect((await get(3)).status).toBe(403)
+	const removed = request(key!, '3')
+	removed.headers.set('x-photo-removal', '1')
+	expect((await service.request(removed)).status).toBe(410)
 	expect((await get(0)).status).toBe(403)
 })
 
