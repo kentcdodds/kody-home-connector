@@ -155,8 +155,12 @@ export function library(
 	): Promise<Movie> {
 		async function lookup() {
 			const [item] = await browse(album, offset, 1)
-			if (!item || item.fingerprint !== fingerprint) throw Error()
-			return item
+			if (item?.fingerprint === fingerprint) return item
+			// Photos added or removed during playback move the clip in its album.
+			const nearby = await browse(album, Math.max(0, offset - 50), 100)
+			const moved = nearby.find((near) => near?.fingerprint === fingerprint)
+			if (!moved) throw Error()
+			return moved
 		}
 		const unit = await lookup()
 		let verified = now()

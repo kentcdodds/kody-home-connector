@@ -306,3 +306,48 @@ test('the listener follows the preferred default route', () => {
 	).toBe('eth0')
 	expect(defaultInterface('')).toBeUndefined()
 })
+
+test('a clip keeps playing when new photos move it in the album', async () => {
+	let now = 0,
+		added = 0,
+		removed = false
+	const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
+	const album = opaque('home.team.v1', binding.album, binding.share)
+	const video = (id: number) => ({
+		type: 'video',
+		id,
+		additional: { thumbnail: { unit_id: id, cache_key: 'c', m: 'ready' } },
+	})
+	const transport: typeof fetch = async (_, options) => {
+		if (options?.method !== 'POST')
+			return new Response(Uint8Array.of(1), {
+				status: 206,
+				headers: {
+					'content-type': 'video/mp4',
+					'content-range': 'bytes 0-0/200',
+					'content-length': '1',
+				},
+			})
+		const params = new URLSearchParams(String(options.body))
+		const at = Number(params.get('offset'))
+		const items = Array.from({ length: added }, () => ({ type: 'photo' }))
+		const list = params.get('api')?.endsWith('Album')
+			? [{ name: 'A', item_count: 9, id: 1, passphrase: binding.share }]
+			: [...items, ...(removed ? [] : [video(2)])].slice(
+					at,
+					at + Number(params.get('limit')),
+				)
+		return Response.json({ success: true, data: { list } })
+	}
+	const file = await library(binding, transport, () => now).resolve(
+		album,
+		0,
+		opaque('home.video.v1.' + album, 2, 'c'),
+	)
+	added = 3
+	now += 15000
+	expect((await file.read(0, 0)).length).toBe(1)
+	removed = true
+	now += 15000
+	await expect(file.read(0, 0)).rejects.toThrow()
+})
