@@ -51,7 +51,8 @@ function installGracefulShutdownHandlers(input: {
 				{ reason },
 			)
 			await closeServerWithWatchdog()
-			input.connector.storage.close()
+			input.connector.googleTv.close()
+			await input.connector.storage.close()
 			await closeHomeConnectorSentry()
 		})()
 

@@ -64,7 +64,13 @@ function ingestPacket(
 		}
 		if (!r.type || !r.name) continue
 		if ((r.ttl ?? 0) === 0) continue
-		records.set(recordKey(r.type, r.name), {
+		// All instances share a PTR owner. Preserve each target instead of keeping
+		// just the last TV (or speaker) in a multicast response.
+		const key =
+			r.type === 'PTR' && typeof r.data === 'string'
+				? r.name + '\0' + r.data
+				: r.name
+		records.set(recordKey(r.type, key), {
 			type: r.type,
 			name: r.name,
 			data: r.data,

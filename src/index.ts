@@ -1,3 +1,4 @@
+import { createGoogleTv } from './adapters/google-tv/index.ts'
 import { movies } from './adapters/synology-movies/index.ts'
 import { createAccessNetworksUnleashedAdapter } from './adapters/access-networks-unleashed/index.ts'
 import { createAraknisSwitchAdapter } from './adapters/araknis-switch/index.ts'
@@ -102,7 +103,9 @@ export async function createHomeConnectorApp() {
 	const nasContainer = createNasContainerAdapter({
 		config,
 	})
+	const googleTv = await createGoogleTv(storage, config.homeConnectorId)
 	const mcp = createHomeConnectorMcpServer({
+		googleTv,
 		movies: movies(config),
 		config,
 		state,
@@ -135,6 +138,7 @@ export async function createHomeConnectorApp() {
 	})
 
 	return {
+		googleTv,
 		config,
 		state,
 		storage,
