@@ -74,8 +74,10 @@ async function start(job?: Job, enable = false) {
 	if (!address || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address))
 		throw Error()
 	host = address
+	const { resolve, photo } = library(binding)
 	const next = gateway({
-		resolve: library(binding).resolve,
+		resolve,
+		photo,
 		async redeem(ticket) {
 			const response = await fetch(authority, {
 				method: 'POST',

@@ -1,0 +1,180 @@
+import { test, expect } from 'vitest'
+import { gateway } from './gateway.ts'
+import { library, opaque, MissingShare } from './library.ts'
+
+const album = opaque('home.album.v1', 1, 'sample')
+const proof = 'hr1_' + '0'.repeat(64)
+function request(token: string, position: string, path = '/photo') {
+	return new Request('https://localhost' + path, {
+		headers: { authorization: 'Bearer ' + token, 'x-position': position },
+	})
+}
+test('single-purpose position grants, read coalescing, offline deadline and denial', async () => {
+	let now = 0,
+		reads = 0,
+		exchanges = 0,
+		denied = false
+	const service = gateway({
+		now: () => now,
+		async resolve() {
+			throw Error()
+		},
+		async redeem(ticket) {
+			exchanges++
+			if (ticket === proof)
+				return {
+					kind: 'stills',
+					album,
+					count: 8,
+					until: now + 45000,
+					next: 'hr1_' + '1'.repeat(64),
+				}
+			if (denied) return null
+			throw Error()
+		},
+		async photo() {
+			reads++
+			return { bytes: new Uint8Array(600000), headers: {} }
+		},
+	})
+	const [key] = await service.register(proof)
+	for (const position of ['8', '-1', '00', '1.5', '/', ''])
+		expect((await service.request(request(key!, position))).status).toBe(403)
+	expect((await service.request(request(key!, '1', '/range'))).status).toBe(403)
+	expect((await service.request(request(key!, '1', '/photo?x'))).status).toBe(
+		403,
+	)
+	expect(reads).toBe(0)
+	const get = () => service.request(request(key!, '1'))
+	await Promise.all([get(), get(), get()])
+	expect((await get()).status).toBe(200)
+	expect(reads).toBe(1)
+	now = 16000
+	expect((await get()).status).toBe(200)
+	now = 44999
+	expect((await get()).status).toBe(200)
+	expect(exchanges).toBe(2)
+	now++
+	expect((await get()).status).toBe(403)
+	denied = true
+	const [next] = await service.register(proof)
+	now += 16000
+	await service.request(request(next!, '1'))
+	expect((await service.request(request(next!, '1'))).status).toBe(403)
+})
+test('overlapping windows use four NAS reads and do not release late replies', async () => {
+	let active = 0,
+		high = 0,
+		now = 0
+	const service = gateway({
+		now: () => now,
+		async resolve() {
+			throw Error()
+		},
+		async redeem() {
+			return { kind: 'stills', album, count: 20, until: 45000, next: proof }
+		},
+		async photo() {
+			high = Math.max(high, ++active)
+			await new Promise((resolve) => setImmediate(resolve))
+			active--
+			return null
+		},
+	})
+	const [key] = await service.register(proof)
+	const get = (i: number) => service.request(request(key!, String(i)))
+	const results = await Promise.all(Array.from({ length: 9 }, (_, i) => get(i)))
+	expect(results.every((r) => r.status === 204)).toBe(true)
+	expect(high).toBe(4)
+	const last = get(10)
+	now = 45000
+	expect((await last).status).toBe(403)
+})
+test('share selection, XL cleanup, wall clock, coarse place and no video bytes', async () => {
+	let shared = true,
+		type = 'photo',
+		downloads = 0
+	const reader = library(
+		{ album: 1, share: 'sample', sid: 'sample' },
+		async (_, init) => {
+			const fields = Object.fromEntries(new URLSearchParams(String(init?.body)))
+			const rows = (list: unknown[]) =>
+				Response.json({ success: true, data: { list } })
+			if (fields.api === 'SYNO.Foto.Browse.Album')
+				return rows(
+					shared
+						? [{ id: 1, name: 'Sample', passphrase: 'sample', item_count: 2 }]
+						: [],
+				)
+			if (fields.api === 'SYNO.Foto.Browse.Item') {
+				expect(fields.passphrase).toBe('"sample"')
+				return rows([
+					{
+						type,
+						time: 1609459200,
+						additional: {
+							address: { city: 'Example', street: 'Hidden' },
+							thumbnail: { unit_id: 2, cache_key: 'sample', xl: 'ready' },
+						},
+					},
+				])
+			}
+			expect(fields.api).toBe('SYNO.Foto.Thumbnail')
+			expect(fields.size).toBe('xl')
+			downloads++
+			return new Response(
+				Uint8Array.from([
+					255, 216, 255, 225, 0, 4, 77, 77, 255, 192, 0, 7, 8, 0, 1, 0, 1, 255,
+					218, 0, 2, 1, 255, 217,
+				]),
+				{ headers: { 'content-type': 'image/jpeg' } },
+			)
+		},
+	)
+	const frame = await reader.photo(album, 0)
+	expect(frame?.headers).toEqual({
+		'X-Photo-Day': '2021-01-01',
+		'X-Photo-Place': 'Example',
+		'X-Photo-Time': '00:00',
+	})
+	expect(frame?.bytes.includes(77)).toBe(false)
+	type = 'video'
+	expect(await reader.photo(album, 1)).toBeNull()
+	shared = false
+	await expect(reader.photo(album, 0)).rejects.toThrow()
+	expect(downloads).toBe(1)
+})
+
+test('one renewal across lanes and share removal invalidates cached positions', async () => {
+	let now = 0,
+		exchanges = 0
+	const service = gateway({
+		now: () => now,
+		async resolve() {
+			throw Error()
+		},
+		async redeem() {
+			exchanges++
+			return {
+				kind: exchanges === 1 ? 'stills' : 'extend',
+				album,
+				count: 5,
+				until: now + 45000,
+				next: 'hr1_' + String(exchanges).repeat(64),
+			}
+		},
+		async photo(_, position) {
+			if (position === 3) throw new MissingShare()
+			return { bytes: new Uint8Array(8), headers: {} }
+		},
+	})
+	const [key] = await service.register(proof)
+	const get = (i: number) => service.request(request(key!, String(i)))
+	now = 16000
+	await Promise.all([get(0), get(1), get(2)])
+	expect(exchanges).toBe(2)
+	now = 45001
+	expect((await get(0)).status).toBe(200)
+	expect((await get(3)).status).toBe(403)
+	expect((await get(0)).status).toBe(403)
+})
