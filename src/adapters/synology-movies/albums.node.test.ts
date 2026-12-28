@@ -41,7 +41,8 @@ function fixture() {
 	}
 	let paired = true,
 		exists = false,
-		timeout = false
+		timeout = false,
+		drop = false
 	let members: number[] = []
 	const api = albumApi(
 		binding,
@@ -110,7 +111,10 @@ function fixture() {
 				exists = false
 				return ok()
 			}
-			if (method === 'add_item') members.push(...value('item'))
+			if (method === 'add_item')
+				members.push(
+					...value('item').filter((x: number) => !drop && !members.includes(x)),
+				)
 			else if (method === 'delete_item')
 				members = members.filter((x) => !value('item').includes(x))
 			else throw Error()
@@ -155,6 +159,7 @@ function fixture() {
 		writes,
 		unpair: () => (paired = false),
 		lose: () => (timeout = true),
+		drop: () => (drop = true),
 	}
 }
 const key = () => crypto.randomUUID()
@@ -309,4 +314,48 @@ test('a missing share and out-of-window item reject before dispatch', async () =
 		}),
 	).toEqual({ state: 'rejected', reason: 'share' })
 	expect(f.writes).toEqual([])
+})
+
+test('adding photos that are already members is confirmed by what the album holds', async () => {
+	const f = fixture()
+	const [a, b] = await f.search()
+	await f.run({ action: 'create', key: key(), name: 'Trip', photos: [a] })
+	const add = (photos: unknown[]) =>
+		f.run({ action: 'add', album: handle(f.row), key: key(), photos })
+	expect(await add([a])).toMatchObject({ state: 'confirmed' })
+	f.drop()
+	expect(await add([a, b])).toEqual({ state: 'uncertain' })
+	expect(f.members()).toEqual([11])
+})
+test('a mixed add finds existing members beyond the first page', async () => {
+	const f = fixture()
+	f.source.push(...Array.from({ length: 300 }, (_, i) => f.item(i + 13)))
+	const first = await f.search()
+	const second = await f.search(f.team, 256)
+	await f.run({ action: 'create', key: key(), name: 'Trip', photos: first })
+	const album = handle(f.row)
+	await f.run({
+		action: 'add',
+		album,
+		key: key(),
+		photos: second.slice(0, -1),
+	})
+	expect(
+		await f.run({ action: 'add', album, key: key(), photos: second.slice(-2) }),
+	).toMatchObject({ state: 'confirmed' })
+	expect(f.members()).toHaveLength(302)
+	expect(new Set(f.members()).size).toBe(302)
+})
+test('photos from before 1970 keep their date and undated photos do not match', async () => {
+	const f = fixture()
+	f.source[0]!.time = -157766400
+	f.source[1]!.time = 0
+	const result = await f.run({
+		action: 'search',
+		album: f.team,
+		offset: 0,
+		to: '1969-12-31',
+	})
+	expect(result).toMatchObject({ photos: [{ offset: 0, day: '1965-01-01' }] })
+	expect('photos' in result && result.photos).toHaveLength(1)
 })

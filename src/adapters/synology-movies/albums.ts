@@ -164,8 +164,12 @@ export async function manage(
 			const found = items.flatMap((p, i) => {
 				const hash = fingerprint(r.album, p)
 				if (!hash) return []
+				// Zero means no date. Photos from before 1970 have negative times.
 				const day =
-					positive(p.time) && p.time < 253402300800
+					Number.isSafeInteger(p.time) &&
+					p.time !== 0 &&
+					p.time >= -62135596800 &&
+					p.time < 253402300800
 						? new Date(p.time * 1000).toISOString().slice(0, 10)
 						: null
 				const place = captionPlace(p.additional)
@@ -238,6 +242,22 @@ export async function manage(
 		}
 		reason = 'unavailable'
 		const result: Receipt = { state: 'uncertain' }
+		// DSM skips photos that are already members, so the count may grow by less.
+		// Then only finding every requested photo in the album confirms the add.
+		async function joined(saved: AlbumRow, before: number) {
+			const grown = saved.item_count - before
+			if (grown === ids.size) return true
+			if (grown < 0 || grown > ids.size) return false
+			const missing = new Set(ids)
+			for (let at = 0; missing.size && at < saved.item_count; at += 256)
+				for (const item of await api.items(
+					saved,
+					at,
+					Math.min(256, saved.item_count - at),
+				))
+					missing.delete(item.id)
+			return !missing.size
+		}
 		async function begin() {
 			fresh()
 			journal.receipts[receipt] = result
@@ -321,7 +341,7 @@ export async function manage(
 						? saved.name !== r.name
 						: r.action === 'remove'
 							? saved.item_count !== before.item_count - ids.size
-							: saved.item_count !== before.item_count + ids.size)
+							: !(await joined(saved, before.item_count)))
 				)
 					throw Error()
 			}
