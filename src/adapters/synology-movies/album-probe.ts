@@ -10,6 +10,7 @@ type Step =
 	| 'listed'
 	| 'sharing'
 	| 'readable'
+	| 'picture'
 	| 'rename'
 	| 'remove'
 	| 'add'
@@ -21,15 +22,18 @@ export async function albumProbe(
 	api: ReturnType<typeof albumApi>,
 	input: 'team' | 'incoming',
 	recipient?: number,
+	view?: (album: string, offset: number) => Promise<unknown>,
 ) {
 	let step: Step = 'pairing'
 	let failed: Step = 'none'
+	let code: number | undefined
 	const report = {
 		paired: false,
 		source: false,
 		listed: false,
 		privateViewer: false,
 		readable: false,
+		picture: false,
 		renamed: false,
 		removed: false,
 		added: false,
@@ -114,6 +118,9 @@ export async function albumProbe(
 			const member = await first(album)
 			if (!member) throw Error()
 			report.readable = true
+			step = 'picture'
+			report.picture = !!(await view?.(album, 0))
+			if (!report.picture) throw Error()
 			const change = async (data: object) => {
 				const value = await request({
 					...data,
@@ -132,8 +139,10 @@ export async function albumProbe(
 			report.removed = await change({ action: 'remove', photos: [member] })
 			step = 'add'
 			report.added = await change({ action: 'add', photos: [photo] })
-		} catch {
+		} catch (error) {
 			failed = step
+			// Timeouts and aborts have their own `code`, which isn't DSM's.
+			code = (error as { dsm?: number }).dsm ?? api.code()
 		}
 		try {
 			step = 'delete'
@@ -170,5 +179,5 @@ export async function albumProbe(
 	} catch {
 		if (failed === 'none') failed = step
 	}
-	return { ...report, failed }
+	return { ...report, failed, ...(code !== undefined && { code }) }
 }

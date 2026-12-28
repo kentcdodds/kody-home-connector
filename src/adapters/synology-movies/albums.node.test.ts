@@ -42,7 +42,8 @@ function fixture() {
 	let paired = true,
 		exists = false,
 		timeout = false,
-		drop = false
+		drop = false,
+		refuse = false
 	let members: number[] = []
 	const older: object[] = []
 	const api = albumApi(
@@ -71,8 +72,11 @@ function fixture() {
 									: [],
 					})
 				reads.push(value('offset'))
+				// DSM refuses to read an owned album by its own share.
+				if (row.passphrase && value('passphrase') === row.passphrase)
+					return Response.json({ success: false, error: { code: 120 } })
 				return ok({
-					list: (value('passphrase') === row.passphrase
+					list: (value('album_id') === row.id
 						? members.map(item)
 						: source
 					).slice(value('offset'), value('offset') + value('limit')),
@@ -92,6 +96,8 @@ function fixture() {
 				return ok({ passphrase: row.passphrase })
 			}
 			if (method === 'update') {
+				if (refuse)
+					return Response.json({ success: false, error: { code: 801 } })
 				const grant = value('permission')[0]
 				expect(grant).toEqual({
 					action: 'update',
@@ -163,6 +169,7 @@ function fixture() {
 		unpair: () => (paired = false),
 		lose: () => (timeout = true),
 		drop: () => (drop = true),
+		refuse: () => (refuse = true),
 	}
 }
 const key = () => crypto.randomUUID()
@@ -271,7 +278,13 @@ for (const source of ['team', 'incoming'] as const) {
 			for (const lost of [false, true]) {
 				const f = fixture()
 				if (lost) f.lose()
-				const result = await albumProbe(f.binding, f.api, source)
+				const result = await albumProbe(
+					f.binding,
+					f.api,
+					source,
+					undefined,
+					async () => true,
+				)
 				expect(result.failed).toBe(lost ? 'rename' : 'none')
 				expect(result.originalPresent && result.deleted).toBe(true)
 				if (!lost)
@@ -385,4 +398,32 @@ test('a grant from a slightly fast clock works, and an album past the first 1000
 	expect(
 		await f.run({ action: 'delete', album: handle(f.row), key: key() }),
 	).toMatchObject({ state: 'confirmed' })
+})
+
+test('the probe reports why DSM refused, even after later reads succeed', async () => {
+	const refused = fixture()
+	refused.refuse()
+	expect(await albumProbe(refused.binding, refused.api, 'team')).toMatchObject({
+		failed: 'sharing',
+		code: 801,
+		deleted: true,
+	})
+	const f = fixture()
+	expect(
+		await albumProbe(f.binding, f.api, 'team', undefined, async () => {
+			throw Object.assign(Error(), { dsm: 803 })
+		}),
+	).toMatchObject({ failed: 'picture', code: 803, deleted: true })
+	const slow = fixture()
+	const timedOut = await albumProbe(
+		slow.binding,
+		slow.api,
+		'team',
+		undefined,
+		async () => {
+			throw new DOMException('', 'TimeoutError')
+		},
+	)
+	expect(timedOut).toMatchObject({ failed: 'picture', deleted: true })
+	expect(timedOut).not.toHaveProperty('code')
 })
