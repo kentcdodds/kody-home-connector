@@ -287,3 +287,26 @@ test('missing recipient rejects before any mutation', async () => {
 	).toEqual({ state: 'rejected', reason: 'recipient' })
 	expect(f.writes).toEqual([])
 })
+
+test('a missing share and out-of-window item reject before dispatch', async () => {
+	const f = fixture()
+	const photos = await f.search(handle(f.frame))
+	const create = { action: 'create', key: key(), name: 'Test', photos }
+	f.frame.id = 3
+	expect(await f.run(create)).toEqual({ state: 'rejected', reason: 'pairing' })
+	f.frame.id = 1
+	const removed = await f.search()
+	f.source.unshift(...Array.from({ length: 768 }, (_, i) => f.item(i + 1000)))
+	f.reads.length = 0
+	const moved = { ...create, key: key(), photos: removed }
+	expect(await f.run(moved)).toEqual({ state: 'rejected', reason: 'photo' })
+	expect(f.reads).toEqual([0, 256, 512])
+	expect(
+		await f.run({
+			...create,
+			key: key(),
+			photos: [photos[0]!.replace(/^[^.]+/, 'a'.repeat(64))],
+		}),
+	).toEqual({ state: 'rejected', reason: 'share' })
+	expect(f.writes).toEqual([])
+})
