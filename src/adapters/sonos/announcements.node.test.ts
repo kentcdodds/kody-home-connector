@@ -78,6 +78,24 @@ it('serializes competing saves, persists encrypted clips, and scopes in-flight s
 		})
 	}
 	try {
+		expect((await call({ action: 'live-capability' })).state).toBe('live-v1')
+		const open = { action: 'live-open', session: 'a'.repeat(64), host }
+		expect((await call({ ...open, host: '203.0.113.5' })).state).toBe(
+			'unavailable',
+		)
+		expect((await call(open)).state).toBe('stream')
+		expect((await call(open)).state).toBe('unavailable')
+		expect(
+			(
+				await call({
+					action: 'live-data',
+					session: open.session,
+					part: 0,
+					end: true,
+					data: '',
+				})
+			).state,
+		).toBe('unavailable')
 		const upload = randomUUID()
 		const write = {
 			action: 'save',
