@@ -10,6 +10,8 @@ import { sonosLibraries, sonosRecordings } from '../../storage/schema.ts'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
 import { clipUri, type ClipResult, type ClipRequest } from './clips.ts'
 
+import { liveActions, liveVoice } from './live-voice.ts'
+
 const id = z.uuid()
 const volume = z.number().int().min(1).max(70)
 const settings = {
@@ -37,6 +39,8 @@ const library = z.strictObject({
 })
 const revision = library.shape.revision
 const request = z.discriminatedUnion('action', [
+	...liveActions,
+	z.strictObject({ action: z.literal('live-capability') }),
 	z.strictObject({ action: z.literal('list') }),
 	z.strictObject({
 		action: z.literal('part'),
@@ -108,6 +112,10 @@ export function createAnnouncements(
 	storage: HomeConnectorStorage,
 	now = Date.now,
 ) {
+	const live = liveVoice(
+		'http://' + defaultHomeLanListenHost + ':' + config.port,
+		now,
+	)
 	const key = { connector_id: config.homeConnectorId }
 	const encrypt = (value: string) =>
 		encryptSecret({
@@ -138,6 +146,7 @@ export function createAnnouncements(
 		setTimeout(prune, ms + 5).unref()
 	}
 	function serve(req: IncomingMessage, res: ServerResponse) {
+		if (live.serve(req, res)) return true
 		if (!req.url?.startsWith('/private-voice/')) return false
 		prune()
 		const entry = streams.get(req.url)
@@ -177,6 +186,13 @@ export function createAnnouncements(
 	async function run(payload: string, play: Play) {
 		const op = request.parse(JSON.parse(payload))
 		prune()
+		if (op.action === 'live-capability') return { state: 'live-v1' }
+		if (
+			op.action === 'live-open' ||
+			op.action === 'live-listen' ||
+			op.action === 'live-data'
+		)
+			return live.call(op)
 		if (op.action === 'part') {
 			const upload = uploads.get(op.upload) ?? {
 				until: now() + 90000,
