@@ -3802,6 +3802,8 @@ export function createHomeConnectorMcpServer(input: {
 	if (input.movies) {
 		for (const [action, description] of Object.entries({
 			status: 'Read listener and pairing state.',
+			album:
+				'Redeem one short-lived, single-action album grant with the paired authority.',
 			prepare: 'Create an encrypted setup key for a trusted Photos reader.',
 			public_key: 'Read the prepared public wrapping key.',
 			bind: 'Accept an encrypted read-only Photos binding from the trusted reader.',
@@ -3820,7 +3822,7 @@ export function createHomeConnectorMcpServer(input: {
 					...buildToolInputSchema(
 						action === 'bind'
 							? { envelope: z.string().max(8192) }
-							: action === 'register'
+							: action === 'register' || action === 'album'
 								? { ticket: z.string().regex(/^hr1_[a-f0-9]{64}$/) }
 								: {},
 					),

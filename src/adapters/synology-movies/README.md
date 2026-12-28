@@ -51,3 +51,54 @@ cache for up to ten seconds. A position beyond the end of a shortened album
 keeps the lease and returns 204 once a new read checks the length. A cached
 photo can still answer until then. The viewer chooses the next positions to
 preload.
+
+## Parent album grants
+
+Only the configured grant authority should be allowed to call
+`synology_movies_album`. It takes a single ticket. The existing worker
+serializes these commands and redeems each ticket at the pinned HTTPS authority.
+The encrypted binding also holds created-album handles, ownership and creation
+time, and per-actor receipts. Preserve that file across updates. Disabling the
+pairing erases these records, so previously created albums become read-only.
+There is no adoption operation.
+
+The API calls in [album-api.ts](./album-api.ts) follow the
+[CirrusPhotos captures](https://github.com/finia2NA/cirrusphotos/blob/0a647b3/docs/capturefindings/album-sharing.md),
+[Shared Space findings](https://github.com/finia2NA/cirrusphotos/blob/0a647b3/docs/SYNOLOGY_PHOTOS_API.md#L1047)
+and
+[client request definitions](https://github.com/finia2NA/cirrusphotos/blob/0a647b3/Sources/SynologyAPI/Transport/SynologyClient.swift#L661-L741).
+[PhotoMigrator](https://github.com/jaimetur/PhotoMigrator/blob/52006ca/src/Features/SynologyPhotos/ClassSynologyPhotos.py#L2125)
+also uses JSON item arrays. Membership uses item IDs, not thumbnail unit IDs.
+The only delete operations are album membership removal and album deletion.
+
+### Explicit live check
+
+Run inside the connector container, from the application directory, only with
+the operator's permission. Each command creates one temporary one-photo album
+and grants the owner of the paired incoming share private viewer access. The
+second command uses the first eligible photo from the paired incoming album. Run
+it only after the first passes.
+
+```sh
+node src/adapters/synology-movies/album-probe.ts team
+node src/adapters/synology-movies/album-probe.ts incoming
+```
+
+The probe prints booleans only. Require every value to be true. Stop on failure.
+A lost reply or failed cleanup can leave a temporary album starting with “Album
+probe”. Inspect it in Photos before any further attempt. Never delete the
+original photo. The probe checks that the original handle still matches after
+removing the membership, adding it back and deleting the album.
+
+Confirm on the installed DSM version that the paired session can create a normal
+album from each source, list its owner and creation time, enable private
+sharing, and read its own shared items by passphrase. Verify that enabling a new
+share starts private, that named viewer readback includes both DSM UID and
+Photos database ID, and that shared albums support rename and membership edits.
+A share's owner name must resolve uniquely to a DSM user. If the name is absent,
+the operator may store the DSM UID as a decimal integer in a mode-0600 file
+named `synology-movies.enc.recipient` beside the binding. The Photos owner ID is
+still required for readback. Do not substitute one ID namespace for the other.
+The probe cannot establish permissions on every incoming share, batch limits,
+locality coverage, or another user's actual view. An unsupported source or
+partial DSM result must not be retried.

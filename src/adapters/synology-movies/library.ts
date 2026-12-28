@@ -15,6 +15,15 @@ export class MissingPairing extends MissingShare {}
 class PastEnd extends Error {}
 export type Binding = { sid: string; album: number; share: string }
 type Share = {
+	owner_user_id?: number
+	shared?: boolean
+	type?: string
+	additional?: {
+		sharing_info?: {
+			privacy_type: string
+			permission?: { type: string; db_id: number }[]
+		}
+	}
 	id: number
 	name: string
 	item_count: number
@@ -121,6 +130,36 @@ export function library(
 		)
 			throw new MissingPairing()
 		const team = album === teamAlbum
+		const recipient = eligible.find(
+			(a) => a.id === binding.album,
+		)?.owner_user_id
+		if (
+			!team &&
+			recipient &&
+			!eligible.some(
+				(a) => opaque('home.album.v1', a.id, a.passphrase) === album,
+			)
+		) {
+			const own = await list<Share>('SYNO.Foto.Browse.Album', '4', {
+				offset: '0',
+				limit: '1000',
+				category: '"normal"',
+				additional: '["sharing_info"]',
+			})
+			for (const row of own) {
+				const info = row.additional?.sharing_info
+				if (
+					row.type === 'normal' &&
+					row.shared &&
+					row.passphrase &&
+					info?.privacy_type === 'private' &&
+					info.permission?.some(
+						(p) => p.type === 'user' && p.db_id === recipient,
+					)
+				)
+					eligible.push(row)
+			}
+		}
 		const share = eligible.find(
 			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,
 		)

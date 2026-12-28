@@ -1,3 +1,5 @@
+import { manage, type Journal } from './albums.ts'
+import { albumApi } from './album-api.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { networkInterfaces } from 'node:os'
 import { renameSync } from 'node:fs'
@@ -18,6 +20,7 @@ import { defaultInterface, listen } from './tls.ts'
 const { path, sharedSecret } = workerData
 type State = {
 	key: string
+	journal?: Journal
 	binding?: Binding
 	authority?: string
 	enabled?: boolean
@@ -183,6 +186,32 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
+	if (action === 'album' && state.authority && state.enabled) {
+		const response = await fetch(state.authority, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.any([job.signal, AbortSignal.timeout(4000)]),
+			headers: { 'x-home-album-read': args.ticket! },
+		})
+		if (response.status !== 200) throw Error()
+		const grant = await response.json()
+		check(job)
+		const journal = structuredClone(
+			state.journal ?? { created: {}, receipts: {} },
+		)
+		const recipient = await readFile(path + '.recipient', 'utf8').then(
+			Number,
+			() => undefined,
+		)
+		return manage(
+			state.binding,
+			albumApi(state.binding, job.signal),
+			grant,
+			journal,
+			async (next) => save({ ...state!, journal: structuredClone(next) }, job),
+			recipient,
+		)
+	}
 	if (action === 'probe' || action === 'enable') {
 		const result = await library(
 			state.binding,

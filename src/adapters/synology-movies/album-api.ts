@@ -1,0 +1,152 @@
+import type { Binding } from './library.ts'
+import type { Geography } from './place.ts'
+
+export type AlbumRow = {
+	id: number
+	name: string
+	owner_user_id: number
+	item_count: number
+	type: string
+	shared: boolean
+	passphrase: string
+	create_time: number
+	additional?: {
+		sharing_info?: {
+			owner?: { name: string }
+			privacy_type: string
+			permission?: { id: number; db_id: number; type: string; role: string }[]
+		}
+	}
+}
+export type PhotoRow = {
+	id: number
+	type: string
+	time: number
+	additional?: Geography & { thumbnail?: { cache_key: string } }
+}
+type Reply = {
+	list?: unknown[]
+	album?: AlbumRow
+	id?: number
+	error_list?: unknown[]
+	passphrase?: string
+}
+
+// DSM form fields are JSON values. Keep this a closed set: no photo mutations.
+export function albumApi(
+	binding: Binding,
+	signal: AbortSignal,
+	transport = fetch,
+) {
+	async function call(
+		api: string,
+		method: string,
+		fields: Record<string, unknown>,
+		version = 1,
+	): Promise<Reply> {
+		const body = new URLSearchParams({
+			api: 'SYNO.Foto' + api,
+			method,
+			version: String(version),
+		})
+		for (const [key, value] of Object.entries(fields))
+			body.set(key, JSON.stringify(value))
+		const res = await transport('http://127.0.0.1:5000/webapi/entry.cgi', {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]),
+			headers: { Cookie: 'id=' + binding.sid },
+			body,
+		})
+		if (res.status !== 200 || res.redirected || !res.body) throw Error()
+		let size = 0
+		const chunks: Buffer[] = []
+		const reader = res.body.getReader()
+		for (;;) {
+			const { done, value: bytes } = await reader.read()
+			if (done) break
+			if ((size += bytes.length) > 4000000) throw Error()
+			chunks.push(Buffer.from(bytes))
+		}
+		const reply = JSON.parse(Buffer.concat(chunks).toString())
+		const errors = reply.data?.error_list
+		if (
+			reply.success !== true ||
+			(errors !== undefined && (!Array.isArray(errors) || errors.length)) ||
+			(['create', 'add_item'].includes(method) && !errors)
+		)
+			throw Error()
+		return reply.data ?? {}
+	}
+	async function list<T>(reply: Promise<Reply>, max = 1000) {
+		const rows = (await reply).list
+		if (!Array.isArray(rows) || rows.length > max) throw Error()
+		return rows as T[]
+	}
+	const album = '.Browse.Album',
+		normal = '.Browse.NormalAlbum',
+		share = '.Sharing.Passphrase'
+	return {
+		me: async () => (await call('.UserInfo', 'me', {})).id,
+		albums: (incoming: boolean) =>
+			list<AlbumRow>(
+				call(
+					album,
+					'list',
+					{
+						category: incoming ? 'normal_share_with_me' : 'normal',
+						additional: ['sharing_info'],
+						offset: 0,
+						limit: 1000,
+					},
+					4,
+				),
+			),
+		users: () =>
+			list<{ id: number; name: string; type: string }>(
+				call('.Sharing.Misc', 'list_user_group', {
+					team_space_sharable_list: false,
+				}),
+			),
+		items: (source: AlbumRow | undefined, offset: number, limit: number) =>
+			list<PhotoRow>(
+				call(
+					source ? '.Browse.Item' : 'Team.Browse.Item',
+					'list',
+					{
+						offset,
+						limit,
+						additional: ['thumbnail', 'address', 'gps'],
+						...(source
+							? { passphrase: source.passphrase }
+							: { sort_by: 'takentime', sort_direction: 'desc' }),
+					},
+					source ? 7 : 1,
+				),
+				limit,
+			),
+		create: async (name: string, item: number[]) =>
+			(await call(normal, 'create', { name, item })).album,
+		enable: async (album_id: number) =>
+			(
+				await call(share, 'set_shared', {
+					policy: 'album',
+					album_id,
+					enabled: true,
+				})
+			).passphrase,
+		invite: (passphrase: string, id: number) =>
+			call(share, 'update', {
+				passphrase,
+				expiration: 0,
+				permission: [
+					{ action: 'update', role: 'view', member: { type: 'user', id } },
+				],
+			}),
+		add: (id: number, item: number[]) => call(normal, 'add_item', { id, item }),
+		remove: (id: number, item: number[]) =>
+			call(normal, 'delete_item', { id, item }),
+		rename: (id: number, name: string) => call(album, 'set_name', { id, name }),
+		delete: (id: number) => call(album, 'delete', { id: [id] }),
+	}
+}
