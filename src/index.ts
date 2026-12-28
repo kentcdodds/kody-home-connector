@@ -1,3 +1,4 @@
+import { movies } from './adapters/synology-movies/index.ts'
 import { createAccessNetworksUnleashedAdapter } from './adapters/access-networks-unleashed/index.ts'
 import { createAraknisSwitchAdapter } from './adapters/araknis-switch/index.ts'
 import { createBondAdapter } from './adapters/bond/index.ts'
@@ -102,6 +103,7 @@ export async function createHomeConnectorApp() {
 		config,
 	})
 	const mcp = createHomeConnectorMcpServer({
+		movies: movies(config),
 		config,
 		state,
 		logger,

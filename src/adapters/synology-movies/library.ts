@@ -1,0 +1,306 @@
+import { createHash } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import type { Movie } from './gateway.ts'
+
+// The connector runs in the NAS host network. Never follow DSM redirects or
+// accept a destination from a client. Keep credentials on loopback.
+const endpoint = 'http://127.0.0.1:5000/webapi/entry.cgi'
+export type Binding = { sid: string; album: number; share: string }
+type Share = {
+	id: number
+	name: string
+	item_count: number
+	passphrase: string
+}
+type Item = {
+	type: string
+	id: number
+	additional?: {
+		thumbnail?: { unit_id: number; cache_key: string; m: string; sm: string }
+		video_convert?: { quality: string }[]
+	}
+}
+export function opaque(domain: string, id: number, value: string) {
+	return createHash('sha256')
+		.update(JSON.stringify([domain, id, value]))
+		.digest('hex')
+}
+export function library(binding: Binding, transport = fetch, now = Date.now) {
+	const Cookie = 'id=' + binding.sid
+	async function list<T>(
+		api: string,
+		version: string,
+		fields: Record<string, string>,
+	) {
+		const r = await transport(endpoint, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.timeout(4500),
+			headers: { Cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: new URLSearchParams({
+				api,
+				version,
+				method: 'list',
+				...fields,
+			}).toString(),
+		})
+		if (r.status !== 200 || !r.body || r.redirected) throw Error()
+		const chunks: Buffer[] = []
+		let length = 0
+		for await (const chunk of chunksOf(r.body)) {
+			length += chunk.length
+			if (length > 2000000) throw Error()
+			chunks.push(Buffer.from(chunk))
+		}
+		const data = JSON.parse(Buffer.concat(chunks).toString())
+		if (
+			data.success !== true ||
+			!Array.isArray(data.data?.list) ||
+			data.data.list.length > Number(fields.limit)
+		)
+			throw Error()
+		return data.data.list as T[]
+	}
+	const teamAlbum = opaque('home.team.v1', binding.album, binding.share)
+	async function browse(album: string, offset: number, limit: number) {
+		const shares = await list<Share>('SYNO.Foto.Browse.Album', '4', {
+			offset: '0',
+			limit: '1000',
+			category: '"normal_share_with_me"',
+		})
+		const valid = shares.filter(
+			(s) =>
+				s &&
+				Number.isSafeInteger(s.id) &&
+				s.id > 0 &&
+				typeof s.passphrase === 'string' &&
+				s.passphrase.length > 0 &&
+				s.passphrase.length <= 512 &&
+				typeof s.name === 'string' &&
+				s.name.trim() &&
+				s.name.length <= 120 &&
+				!/[\p{C}<>]/u.test(s.name) &&
+				Number.isSafeInteger(s.item_count) &&
+				s.item_count >= 0 &&
+				s.item_count <= 1000000,
+		)
+		const eligible = valid.filter(
+			(s) =>
+				!valid.some(
+					(other) =>
+						s !== other &&
+						(s.id === other.id || s.passphrase === other.passphrase),
+				),
+		)
+		if (
+			!eligible.some(
+				(s) => s.id === binding.album && s.passphrase === binding.share,
+			)
+		)
+			throw Error()
+		const team = album === teamAlbum
+		const share = eligible.find(
+			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,
+		)
+		if (!team && (!share || offset >= share.item_count)) throw Error()
+		const passphrase = share?.passphrase ?? ''
+		const items = await list<Item>(
+			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
+			team ? '1' : '7',
+			{
+				limit: String(limit),
+				offset: String(offset),
+				additional: '["thumbnail","video_meta","video_convert"]',
+				...(team
+					? { sort_by: '"takentime"', sort_direction: '"desc"' }
+					: { passphrase: JSON.stringify(passphrase) }),
+			},
+		)
+		return items.map((item) => {
+			const thumb = item?.additional?.thumbnail
+			if (
+				item?.type !== 'video' ||
+				!Number.isSafeInteger(item.id) ||
+				item.id < 1 ||
+				!thumb ||
+				!Number.isSafeInteger(thumb.unit_id) ||
+				thumb.unit_id < 1 ||
+				typeof thumb.cache_key !== 'string' ||
+				!thumb.cache_key ||
+				thumb.cache_key.length > 512 ||
+				!(thumb.m === 'ready' || thumb.sm === 'ready')
+			)
+				return null
+			return {
+				unit: item.id,
+				cache: thumb.cache_key,
+				team,
+				passphrase,
+				fingerprint: opaque('home.video.v1.' + album, item.id, thumb.cache_key),
+				qualities: item.additional?.video_convert?.map((c) => c.quality) ?? [],
+			}
+		})
+	}
+	async function resolve(
+		album: string,
+		offset: number,
+		fingerprint: string,
+	): Promise<Movie> {
+		async function lookup() {
+			const [item] = await browse(album, offset, 1)
+			if (!item || item.fingerprint !== fingerprint) throw Error()
+			return item
+		}
+		const unit = await lookup()
+		let verified = now()
+		const quality =
+			['high', 'medium', 'low', 'orig_h264'].find((q) =>
+				unit.qualities.includes(q),
+			) ?? 'original'
+		let size = 0
+		async function read(start: number, end: number) {
+			if (now() - verified >= 15000) {
+				await lookup()
+				verified = now()
+			}
+			const target = new URL(endpoint)
+			target.search = new URLSearchParams({
+				api: unit.team ? 'SYNO.FotoTeam.Streaming' : 'SYNO.Foto.Streaming',
+				version: '2',
+				method: 'streaming',
+				id: String(unit.unit),
+				quality,
+				cache_key: unit.cache,
+				...(!unit.team && {
+					passphrase: unit.passphrase,
+					_sharing_id: unit.passphrase,
+				}),
+			}).toString()
+			const r = await transport(target, {
+				method: 'GET',
+				redirect: 'error',
+				signal: AbortSignal.timeout(4500),
+				headers: {
+					Cookie: 'id=' + binding.sid,
+					Range: 'bytes=' + start + '-' + end,
+					'Accept-Encoding': 'identity',
+				},
+			})
+			const match = /^bytes (\d+)-(\d+)\/(\d{1,15})$/.exec(
+				r.headers.get('content-range') ?? '',
+			)
+			if (
+				!r.body ||
+				r.status !== 206 ||
+				r.redirected ||
+				!match ||
+				+match[1] !== start ||
+				+match[2] !== end ||
+				+match[3] <= end ||
+				(size && +match[3] !== size) ||
+				!/^video\/(mp4|quicktime)(;|$)/i.test(
+					r.headers.get('content-type') ?? '',
+				) ||
+				Number(r.headers.get('content-length')) !== end - start + 1
+			) {
+				await r.body?.cancel()
+				throw Error('Invalid stream')
+			}
+			size = +match[3]
+			const data = new Uint8Array(end - start + 1)
+			let pos = 0
+			for await (const chunk of chunksOf(r.body)) {
+				if (pos + chunk.length > data.length) throw Error('Invalid range')
+				data.set(chunk, pos)
+				pos += chunk.length
+			}
+			if (pos !== data.length) throw Error('Short read')
+			return data
+		}
+		await read(0, 0)
+		return { size, read }
+	}
+	// Bounded, read-only preflight. Probe a fast-start clip in Shared Space.
+	// Decode both streams locally, without returning names, selectors or bytes.
+	async function probe() {
+		for (let offset = 0; offset < 500; offset += 100) {
+			const page = await browse(teamAlbum, offset, 100)
+			const index = page.findIndex(Boolean)
+			if (index >= 0) {
+				const file = await resolve(
+					teamAlbum,
+					offset + index,
+					page[index]!.fingerprint,
+				)
+				const chunks = []
+				for (
+					let start = 0;
+					start < Math.min(file.size, 4194304);
+					start += 262144
+				)
+					chunks.push(
+						await file.read(start, Math.min(file.size - 1, start + 262143)),
+					)
+				await decode(Buffer.concat(chunks))
+				return { status: 206, exactRange: true, audio: true, video: true }
+			}
+			if (page.length < 100) break
+		}
+		throw Error()
+	}
+	return { resolve, probe }
+}
+export async function decode(bytes: Buffer) {
+	const child = spawn(
+		'ffmpeg',
+		[
+			'-nostdin',
+			'-loglevel',
+			'error',
+			'-protocol_whitelist',
+			'pipe',
+			'-i',
+			'pipe:0',
+			'-map',
+			'0:v:0',
+			'-map',
+			'0:a:0',
+			'-threads',
+			'1',
+			'-t',
+			'0.5',
+			'-f',
+			'framecrc',
+			'pipe:1',
+		],
+		{
+			stdio: ['pipe', 'pipe', 'ignore'],
+			timeout: 10000,
+			killSignal: 'SIGKILL',
+		},
+	)
+	child.stdin.on('error', () => {})
+	child.stdin.end(bytes)
+	let result = ''
+	child.stdout.on('data', (chunk) => {
+		if (result.length < 65536) result += String(chunk)
+	})
+	const code = await new Promise((resolve, reject) => {
+		child.once('error', reject)
+		child.once('close', resolve)
+	})
+	if (code !== 0 || !/^0,/m.test(result) || !/^1,/m.test(result)) throw Error()
+}
+
+async function* chunksOf(body: ReadableStream<Uint8Array>) {
+	const reader = body.getReader()
+	try {
+		for (;;) {
+			const { done, value } = await reader.read()
+			if (done) return
+			yield value
+		}
+	} finally {
+		await reader.cancel().catch(() => {})
+	}
+}

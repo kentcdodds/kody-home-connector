@@ -14,7 +14,7 @@ ARG APP_COMMIT_SHA=unknown
 
 COPY --from=deps /app /app
 
-RUN apk add --no-cache openssh-client ffmpeg
+RUN apk add --no-cache openssh-client ffmpeg openssl
 
 ENV NODE_ENV=production
 ENV PORT=4040

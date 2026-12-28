@@ -1,0 +1,203 @@
+import { expect, test } from 'vitest'
+import { gateway } from './gateway.ts'
+import { library, opaque } from './library.ts'
+import { movies } from './index.ts'
+import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
+import { randomUUID, randomBytes } from 'node:crypto'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+test('off until explicitly prepared, encrypted persistence and no plaintext setup', async () => {
+	const dataPath = await mkdtemp(join(tmpdir(), 'movies-'))
+	try {
+		const config = createTestHomeConnectorConfig({
+			dataPath,
+			sharedSecret: randomUUID(),
+		})
+		const run = movies(config)
+		expect(await run('status', {})).toMatchObject({ prepared: false })
+		expect(await run('register', {})).toBeUndefined()
+		const result = await run('prepare', {})
+		expect(typeof result?.publicKey).toBe('string')
+		expect(
+			(
+				await readFile(join(dataPath, 'synology-movies.enc'), 'utf8')
+			).startsWith('enc:v1:'),
+		).toBe(true)
+		expect(await run('bind', { envelope: 'invalid' })).toBeUndefined()
+		expect(await movies(config)('status', {})).toEqual({
+			prepared: true,
+			bound: false,
+			enabled: false,
+		})
+		expect(await run('disable', {})).toEqual({ enabled: false })
+	} finally {
+		await rm(dataPath, { force: true, recursive: true })
+	}
+}, 15000)
+
+function fixture() {
+	let now = 0,
+		offline = false,
+		denied = false
+	const grant = 'hr1_' + randomBytes(32).toString('hex')
+	const service = gateway({
+		now: () => now,
+		async redeem(value) {
+			if (offline) throw Error()
+			if (denied) return null
+			return {
+				kind: value === grant ? 'movie' : 'renew',
+				album: 'example',
+				offset: 0,
+				clips: [null, 'e'.repeat(64) + '.3'],
+				next: 'renew',
+				until: now + 90000,
+			}
+		},
+		async resolve(album, index, stamp) {
+			expect([album, index, stamp]).toEqual(['example', 1, 'e'.repeat(64)])
+			return {
+				size: 300000,
+				async read(start, end) {
+					return new Uint8Array(end - start + 1)
+				},
+			}
+		},
+	})
+	const call = (path: string, key: string, range?: string) =>
+		service.request(
+			new Request('https://example.invalid/' + path, {
+				method: range ? 'GET' : 'POST',
+				headers: {
+					Authorization: 'Bearer ' + key,
+					...(range && { Range: range }),
+				},
+			}),
+		)
+	return {
+		register: async () => (await service.register(grant))[1]!,
+		call,
+		advance: (ms: number) => {
+			now += ms
+		},
+		deny: () => {
+			denied = true
+		},
+		disconnect: () => {
+			offline = true
+		},
+	}
+}
+test('one-use open, bounded seeks and revocation', async () => {
+	const f = fixture(),
+		ticket = await f.register()
+	const responses = await Promise.all([
+		f.call('open', ticket),
+		f.call('open', ticket),
+	])
+	expect(responses.map((r) => r.status).sort()).toEqual([204, 403])
+	const lease = responses.find((r) => r.ok)!.headers.get('x-playback')!
+	for (const range of [
+		'bytes=0-',
+		'bytes=3-2',
+		'bytes=0-262144',
+		'bytes=0-1,2-3',
+		'bytes=0-300000',
+	])
+		expect((await f.call('range', lease, range)).status).toBe(416)
+	const r = await f.call('range', lease, 'bytes=276000-276009')
+	expect(r.status).toBe(206)
+	expect(r.headers.get('content-range')).toBe('bytes 276000-276009/300000')
+	f.advance(15000)
+	f.deny()
+	expect((await f.call('range', lease, 'bytes=0-0')).status).toBe(403)
+})
+test('registered movies open offline and stop at the last authorized deadline', async () => {
+	const f = fixture(),
+		ticket = await f.register()
+	f.disconnect()
+	f.advance(20000)
+	const r = await f.call('open', ticket)
+	expect(r.status).toBe(204)
+	const lease = r.headers.get('x-playback')!
+	expect((await f.call('range', lease, 'bytes=0-0')).status).toBe(206)
+	f.advance(70000)
+	expect((await f.call('range', lease, 'bytes=0-0')).status).toBe(403)
+})
+
+for (const team of [true, false])
+	test('fresh share and exact streaming response, team=' + team, async () => {
+		let now = 0,
+			removed = false,
+			changed = false,
+			status = 206
+		const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
+		const album = opaque(
+			team ? 'home.team.v1' : 'home.album.v1',
+			binding.album,
+			binding.share,
+		)
+		const stamp = opaque('home.video.v1.' + album, 2, 'sample')
+		const transport: typeof fetch = async (url, options) => {
+			const list = (items: unknown[]) =>
+				Response.json({ success: true, data: { list: items } })
+			if (options?.method === 'POST') {
+				const params = new URLSearchParams(String(options.body))
+				if (params.get('api')?.endsWith('Album')) {
+					expect(params.get('category')).toBe('"normal_share_with_me"')
+					return list(
+						removed
+							? []
+							: [
+									{
+										name: 'Example',
+										item_count: 3,
+										id: 1,
+										passphrase: binding.share,
+									},
+								],
+					)
+				}
+				return list([
+					{
+						type: 'video',
+						id: changed ? 3 : 2,
+						additional: {
+							thumbnail: { unit_id: 2, cache_key: 'sample', m: 'ready' },
+							video_convert: [{ quality: 'high' }],
+						},
+					},
+				])
+			}
+			const target = new URL(String(url))
+			expect(target.searchParams.get('api')).toBe(
+				team ? 'SYNO.FotoTeam.Streaming' : 'SYNO.Foto.Streaming',
+			)
+			expect(target.searchParams.get('quality')).toBe('high')
+			expect(target.searchParams.has('passphrase')).toBe(!team)
+			expect(target.searchParams.has('sid')).toBe(false)
+			return new Response(Uint8Array.of(1), {
+				status,
+				headers: {
+					'content-type': 'video/mp4',
+					'content-range': 'bytes 0-0/200',
+					'content-length': '1',
+				},
+			})
+		}
+		const { resolve } = library(binding, transport, () => now)
+		const file = await resolve(album, 0, stamp)
+		expect(file.size).toBe(200)
+		await expect(file.read(1, 1)).rejects.toThrow()
+		status = 200
+		await expect(file.read(0, 0)).rejects.toThrow()
+		status = 206
+		now += 15000
+		changed = true
+		await expect(file.read(0, 0)).rejects.toThrow()
+		changed = false
+		removed = true
+		await expect(file.read(0, 0)).rejects.toThrow()
+	})

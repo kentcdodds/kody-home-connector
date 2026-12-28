@@ -1,0 +1,96 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { createHash, X509Certificate } from 'node:crypto'
+import { createServer } from 'node:https'
+import { isIPv4 } from 'node:net'
+import { once } from 'node:events'
+import type { gateway } from './gateway.ts'
+
+export async function identity(host: string) {
+	if (!isIPv4(host)) throw Error()
+	const { stdout } = await promisify(execFile)('openssl', [
+		'req',
+		'-x509',
+		'-newkey',
+		'ec',
+		'-pkeyopt',
+		'ec_paramgen_curve:P-256',
+		'-nodes',
+		'-days',
+		'3650',
+		'-subj',
+		'/CN=movies',
+		'-addext',
+		'subjectAltName=IP:' + host,
+		'-keyout',
+		'-',
+		'-out',
+		'-',
+	])
+	const at = stdout.indexOf('-----BEGIN CERTIFICATE-----')
+	const cert = stdout.slice(at),
+		key = stdout.slice(0, at)
+	const pin = createHash('sha256')
+		.update(
+			new X509Certificate(cert).publicKey.export({
+				format: 'der',
+				type: 'spki',
+			}),
+		)
+		.digest('hex')
+	return { cert, key, pin }
+}
+
+export async function listen(
+	host: string,
+	serve: ReturnType<typeof gateway>,
+	port = 9443,
+) {
+	const { key, cert, pin } = await identity(host)
+	let active = 0
+	const server = createServer(
+		{
+			key,
+			cert,
+			minVersion: 'TLSv1.2',
+			handshakeTimeout: 5000,
+			headersTimeout: 5000,
+			requestTimeout: 10000,
+			maxHeaderSize: 2048,
+		},
+		async (req, res) => {
+			if (
+				active >= 12 ||
+				req.headers['transfer-encoding'] ||
+				(req.headers['content-length'] ?? '0') !== '0' ||
+				!(
+					(req.url === '/open' && req.method === 'POST') ||
+					(req.url === '/range' && req.method === 'GET')
+				)
+			) {
+				res.writeHead(403, { Connection: 'close' }).end()
+				return
+			}
+			active++
+			try {
+				const response = await serve.request(
+					new Request('https://localhost' + req.url, {
+						method: req.method,
+						headers: req.headers as Record<string, string>,
+					}),
+				)
+				res.writeHead(response.status, Object.fromEntries(response.headers))
+				res.end(Buffer.from(await response.arrayBuffer()))
+			} catch {
+				res.destroy()
+			} finally {
+				active--
+			}
+		},
+	)
+	server.maxConnections = 32
+	server.setTimeout(15000)
+	server.listen(port, host)
+	await once(server, 'listening')
+	return { server, pin }
+}
