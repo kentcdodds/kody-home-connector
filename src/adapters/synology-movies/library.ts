@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { clean } from './jpeg.ts'
 import { captionPlace } from './caption-place.ts'
+import { everyAlbum } from './album-api.ts'
 import type { Geography } from './place.ts'
 import type { Movie } from './gateway.ts'
 
@@ -94,11 +95,13 @@ export function library(
 	}
 	const teamAlbum = opaque('home.team.v1', binding.album, binding.share)
 	async function select(album: string, offset: number) {
-		const shares = await list<Share>('SYNO.Foto.Browse.Album', '4', {
-			offset: '0',
-			limit: '1000',
-			category: '"normal_share_with_me"',
-		})
+		const shares = await everyAlbum((at) =>
+			list<Share>('SYNO.Foto.Browse.Album', '4', {
+				offset: String(at),
+				limit: '1000',
+				category: '"normal_share_with_me"',
+			}),
+		)
 		const valid = shares.filter(
 			(s) =>
 				s &&
@@ -140,12 +143,14 @@ export function library(
 				(a) => opaque('home.album.v1', a.id, a.passphrase) === album,
 			)
 		) {
-			const own = await list<Share>('SYNO.Foto.Browse.Album', '4', {
-				offset: '0',
-				limit: '1000',
-				category: '"normal"',
-				additional: '["sharing_info"]',
-			})
+			const own = await everyAlbum((at) =>
+				list<Share>('SYNO.Foto.Browse.Album', '4', {
+					offset: String(at),
+					limit: '1000',
+					category: '"normal"',
+					additional: '["sharing_info"]',
+				}),
+			)
 			for (const row of own) {
 				const info = row.additional?.sharing_info
 				if (

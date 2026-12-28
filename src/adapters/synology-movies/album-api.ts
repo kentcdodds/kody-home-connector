@@ -32,6 +32,17 @@ type Reply = {
 	passphrase?: string
 }
 
+/** Every album, in pages. An endless or enormous list fails instead of truncating. */
+export async function everyAlbum<T>(page: (offset: number) => Promise<T[]>) {
+	const all: T[] = []
+	for (let offset = 0; offset < 10000; offset += 1000) {
+		const rows = await page(offset)
+		all.push(...rows)
+		if (rows.length < 1000) return all
+	}
+	throw Error()
+}
+
 // DSM form fields are JSON values. Keep this a closed set: no photo mutations.
 export function albumApi(
 	binding: Binding,
@@ -89,17 +100,19 @@ export function albumApi(
 	return {
 		me: async () => (await call('.UserInfo', 'me', {})).id,
 		albums: (incoming: boolean) =>
-			list<AlbumRow>(
-				call(
-					album,
-					'list',
-					{
-						category: incoming ? 'normal_share_with_me' : 'normal',
-						additional: ['sharing_info'],
-						offset: 0,
-						limit: 1000,
-					},
-					4,
+			everyAlbum((offset) =>
+				list<AlbumRow>(
+					call(
+						album,
+						'list',
+						{
+							category: incoming ? 'normal_share_with_me' : 'normal',
+							additional: ['sharing_info'],
+							offset,
+							limit: 1000,
+						},
+						4,
+					),
 				),
 			),
 		users: () =>

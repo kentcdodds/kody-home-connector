@@ -72,13 +72,15 @@ export async function manage(
 	persist: (journal: Journal) => Promise<void>,
 	recipient?: number,
 ) {
-	const { request: r, actor, until } = grant.parse(raw)
+	const { request: r, actor, until: granted } = grant.parse(raw)
+	// The issuer's clock may run ahead. Shorten a long grant rather than refuse it.
+	const until = Math.min(granted, Date.now() + 20000)
 	const receipt = 'key' in r ? opaque(actor, 0, r.key) : ''
 	let reason: Reason = 'unavailable'
 	let sent = false
 	const previous = journal.receipts[receipt]
 	function fresh() {
-		if (Date.now() >= until || until > Date.now() + 20000) {
+		if (Date.now() >= until) {
 			reason = 'expired'
 			throw Error()
 		}

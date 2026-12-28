@@ -125,6 +125,8 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
+		// The recipient belongs to this pairing and must not outlive it.
+		await rm(path + '.recipient', { force: true })
 		state = undefined
 		return { enabled: false }
 	}
@@ -184,6 +186,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 				state.authority !== authority.href)
 		)
 			throw Error()
+		if (!state.binding) await rm(path + '.recipient', { force: true })
 		await save({ ...state, binding, authority: authority.href }, job)
 		if (state.enabled) await start(job)
 		return { bound: true }

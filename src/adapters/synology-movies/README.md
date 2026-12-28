@@ -92,8 +92,9 @@ share starts private, that named viewer readback includes both DSM UID and
 Photos database ID, and that shared albums support rename and membership edits.
 A share's owner name must resolve uniquely to a DSM user. If the name is absent,
 the operator may store the DSM UID as a decimal integer in a mode-0600 file
-named `synology-movies.enc.recipient` beside the binding. The Photos owner ID is
-still required for readback. Do not substitute one ID namespace for the other.
-The probe cannot establish permissions on every incoming share, batch limits,
-locality coverage, or another user's actual view. An unsupported source or
-partial DSM result must not be retried.
+named `synology-movies.enc.recipient` beside the binding, after pairing.
+Disabling or pairing again removes it. The Photos owner ID is still required for
+readback. Do not substitute one ID namespace for the other. The probe cannot
+establish permissions on every incoming share, batch limits, locality coverage,
+or another user's actual view. An unsupported source or partial DSM result must
+not be retried.

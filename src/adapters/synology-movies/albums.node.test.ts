@@ -44,6 +44,7 @@ function fixture() {
 		timeout = false,
 		drop = false
 	let members: number[] = []
+	const older: object[] = []
 	const api = albumApi(
 		binding,
 		new AbortController().signal,
@@ -61,9 +62,10 @@ function fixture() {
 					return ok({
 						list:
 							value('category') === 'normal'
-								? exists
-									? [row]
-									: []
+								? [...older, ...(exists ? [row] : [])].slice(
+										value('offset'),
+										value('offset') + value('limit'),
+									)
 								: paired
 									? [frame]
 									: [],
@@ -152,6 +154,7 @@ function fixture() {
 		reads,
 		team,
 		members: () => members,
+		older,
 		search,
 		row,
 		journal,
@@ -358,4 +361,28 @@ test('photos from before 1970 keep their date and undated photos do not match', 
 	})
 	expect(result).toMatchObject({ photos: [{ offset: 0, day: '1965-01-01' }] })
 	expect('photos' in result && result.photos).toHaveLength(1)
+})
+
+test('a grant from a slightly fast clock works, and an album past the first 1000 is found', async () => {
+	const f = fixture()
+	f.older.push(
+		...Array.from({ length: 1000 }, (_, i) => ({
+			id: 5000 + i,
+			owner_user_id: 20,
+			type: 'normal',
+			create_time: 1,
+			item_count: 0,
+			passphrase: '',
+			shared: false,
+		})),
+	)
+	const [a] = await f.search()
+	const create = { action: 'create', key: key(), name: 'Trip', photos: [a] }
+	expect(await f.run(create, Date.now() + 25000)).toEqual({
+		state: 'confirmed',
+		album: handle(f.row),
+	})
+	expect(
+		await f.run({ action: 'delete', album: handle(f.row), key: key() }),
+	).toMatchObject({ state: 'confirmed' })
 })
