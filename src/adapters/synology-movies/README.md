@@ -73,18 +73,13 @@ The only delete operations are album membership removal and album deletion.
 
 ### Explicit live check
 
-Run inside the connector container, from the application directory, only with
-the operator's permission. Each command creates one temporary one-photo album
-and grants the owner of the paired incoming share private viewer access. The
-second command uses the first eligible photo from the paired incoming album. Run
-it only after the first passes.
-
-```sh
-node src/adapters/synology-movies/album-probe.ts team
-node src/adapters/synology-movies/album-probe.ts incoming
-```
-
-The probe prints booleans only. Require every value to be true. Stop on failure.
+With operator permission, invoke the serialized connector MCP tool
+`synology_movies_album_probe` with `{"source":"team"}`. Only when every boolean
+is true and `failed` is `none`, invoke it with `{"source":"incoming"}`.
+Each call creates one temporary one-photo album, invites the paired share's
+owner as a private viewer, verifies membership, renames it and attempts cleanup.
+The second call uses the paired incoming album as its source. The only
+non-boolean field, `failed`, identifies the first failed step. Stop on failure.
 A lost reply or failed cleanup can leave a temporary album starting with “Album
 probe”. Inspect it in Photos before any further attempt. Never delete the
 original photo. The probe checks that the original handle still matches after

@@ -41,9 +41,11 @@ export function movies(config: HomeConnectorConfig) {
 			const timeout =
 				action === 'register'
 					? 2400
-					: action === 'probe' || action === 'enable'
-						? 60000
-						: 30000
+					: action === 'album_probe'
+						? 90000
+						: action === 'probe' || action === 'enable'
+							? 60000
+							: 30000
 			// Leave time to close a provisional listener and deliver the reply.
 			const deadline = Date.now() + timeout - 100
 			const timer = setTimeout(() => {

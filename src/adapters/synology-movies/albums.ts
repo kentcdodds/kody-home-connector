@@ -38,7 +38,19 @@ const grant = z.strictObject({
 	actor: album,
 	request,
 })
-type Receipt = { state: 'confirmed' | 'uncertain' | 'rejected'; album?: string }
+type Reason =
+	| 'expired'
+	| 'pairing'
+	| 'share'
+	| 'ownership'
+	| 'photo'
+	| 'recipient'
+	| 'unavailable'
+type Receipt = {
+	reason?: Reason
+	state: 'confirmed' | 'uncertain' | 'rejected'
+	album?: string
+}
 export type Journal = {
 	created: Record<string, { owner: number; time: number }>
 	receipts: Record<string, Receipt>
@@ -61,143 +73,180 @@ export async function manage(
 	recipient?: number,
 ) {
 	const { request: r, actor, until } = grant.parse(raw)
-	function fresh() {
-		if (Date.now() >= until || until > Date.now() + 20000) throw Error()
-	}
-	fresh()
-	const incoming = await api.albums(true)
-	const frame = incoming.filter(
-		(a) => a.id === binding.album || a.passphrase === binding.share,
-	)
-	const paired = frame[0]
-	if (
-		frame.length !== 1 ||
-		!paired ||
-		paired.id !== binding.album ||
-		paired.passphrase !== binding.share
-	)
-		throw Error()
 	const receipt = 'key' in r ? opaque(actor, 0, r.key) : ''
-	if (r.action === 'status' || journal.receipts[receipt])
-		return journal.receipts[receipt] ?? { state: 'unknown' }
-	const team = opaque('home.team.v1', binding.album, binding.share)
-	const me = await api.me()
-	if (!positive(me)) throw Error()
-	const owned = async () =>
-		(await api.albums(false)).filter(
-			(a) =>
-				a.type === 'normal' &&
-				a.owner_user_id === me &&
-				positive(a.id) &&
-				positive(a.create_time),
-		)
-	function privateViewer(a: AlbumRow) {
-		const info = a.additional?.sharing_info
-		return (
-			info?.privacy_type === 'private' &&
-			info.permission?.length === 1 &&
-			info.permission[0]?.type === 'user' &&
-			info.permission[0]?.role === 'view' &&
-			info.permission[0]?.db_id === paired!.owner_user_id
-		)
-	}
-	const mine = await owned()
-	const visible = [
-		...incoming,
-		...mine.filter((a) => a.shared === true && privateViewer(a)),
-	].filter(
-		(a) =>
-			positive(a.id) &&
-			a.passphrase &&
-			Number.isSafeInteger(a.item_count) &&
-			a.item_count >= 0,
-	)
-	function editable(a: AlbumRow) {
-		const entry = journal.created[handle(a)]
-		return (
-			mine.includes(a) && entry?.owner === me && entry.time === a.create_time
-		)
-	}
-	if (r.action === 'catalog')
-		return { editable: visible.filter(editable).map(handle) }
-	function source(id: string) {
-		if (id === team) return
-		const matches = visible.filter((a) => handle(a) === id)
-		if (matches.length !== 1) throw Error()
-		return matches[0]!
-	}
-	async function page(id: string, start: number) {
-		const row = source(id)
-		if (row && start >= row.item_count) return []
-		return api.items(
-			row,
-			start,
-			Math.min(256, row ? row.item_count - start : 256),
-		)
-	}
-	if (r.action === 'search') {
-		const items = await page(r.album, r.offset)
-		const found = items.flatMap((p, i) => {
-			const hash = fingerprint(r.album, p)
-			if (!hash) return []
-			const day =
-				positive(p.time) && p.time < 253402300800
-					? new Date(p.time * 1000).toISOString().slice(0, 10)
-					: null
-			const place = captionPlace(p.additional)
-			if (
-				(r.from && (!day || day < r.from)) ||
-				(r.to && (!day || day > r.to)) ||
-				(r.place && !place?.toLowerCase().includes(r.place.toLowerCase()))
-			)
-				return []
-			const offset = r.offset + i
-			return [
-				{ photo: r.album + '.' + offset + '.' + hash, offset, day, place },
-			]
-		})
-		return { photos: found, next: items.length === 256 ? r.offset + 256 : null }
-	}
-	const target = r.action === 'create' ? undefined : source(r.album)
-	if (r.action !== 'create' && (!target || !editable(target))) throw Error()
-	const ids = new Set<number>()
-	if ('photos' in r) {
-		const pages = new Map<string, PhotoRow[]>()
-		for (const token of r.photos) {
-			const [id, pos, hash] = token.split('.') as [string, string, string]
-			if (r.action === 'remove' && id !== r.album) throw Error()
-			const index = Number(pos),
-				start = index - (index % 256),
-				k = id + '.' + start
-			if (!pages.has(k)) pages.set(k, await page(id, start))
-			const row = pages.get(k)![index - start]
-			if (!row || fingerprint(id, row) !== hash) throw Error()
-			ids.add(row.id)
+	let reason: Reason = 'unavailable'
+	let sent = false
+	const previous = journal.receipts[receipt]
+	function fresh() {
+		if (Date.now() >= until || until > Date.now() + 20000) {
+			reason = 'expired'
+			throw Error()
 		}
 	}
-	let uid = recipient
-	if (r.action === 'create') {
-		const owner = paired.additional?.sharing_info?.owner?.name
-		if (owner) {
-			const matches = (await api.users()).filter(
-				(u) => u.type === 'user' && u.name === owner,
-			)
-			if (matches.length !== 1) throw Error()
-			uid = matches[0]!.id
-		}
+	try {
+		fresh()
+		if (r.action === 'status' || journal.receipts[receipt])
+			return journal.receipts[receipt] ?? { state: 'unknown' }
+		reason = 'pairing'
+		const incoming = await api.albums(true)
+		const frame = incoming.filter(
+			(a) => a.id === binding.album || a.passphrase === binding.share,
+		)
+		const paired = frame[0]
 		if (
-			!positive(uid) ||
-			!positive(paired.owner_user_id) ||
-			me === paired.owner_user_id
+			frame.length !== 1 ||
+			!paired ||
+			paired.id !== binding.album ||
+			paired.passphrase !== binding.share
 		)
 			throw Error()
-	}
-	const result: Receipt = { state: 'uncertain' }
-	journal.receipts[receipt] = result
-	await persist(journal)
-	fresh()
-	try {
+		reason = 'ownership'
+		const team = opaque('home.team.v1', binding.album, binding.share)
+		const me = await api.me()
+		if (!positive(me)) throw Error()
+		const owned = async () =>
+			(await api.albums(false)).filter(
+				(a) =>
+					a.type === 'normal' &&
+					a.owner_user_id === me &&
+					positive(a.id) &&
+					positive(a.create_time),
+			)
+		function privateViewer(a: AlbumRow) {
+			const info = a.additional?.sharing_info
+			return (
+				info?.privacy_type === 'private' &&
+				info.permission?.length === 1 &&
+				info.permission[0]?.type === 'user' &&
+				info.permission[0]?.role === 'view' &&
+				info.permission[0]?.db_id === paired!.owner_user_id
+			)
+		}
+		const mine = await owned()
+		const visible = [
+			...incoming,
+			...mine.filter((a) => a.shared === true && privateViewer(a)),
+		].filter(
+			(a) =>
+				positive(a.id) &&
+				a.passphrase &&
+				Number.isSafeInteger(a.item_count) &&
+				a.item_count >= 0,
+		)
+		function editable(a: AlbumRow) {
+			const entry = journal.created[handle(a)]
+			return (
+				mine.includes(a) && entry?.owner === me && entry.time === a.create_time
+			)
+		}
+		if (r.action === 'catalog')
+			return { editable: visible.filter(editable).map(handle) }
+		function source(id: string) {
+			if (id === team) return
+			const matches = visible.filter((a) => handle(a) === id)
+			if (matches.length !== 1) {
+				reason = 'share'
+				throw Error()
+			}
+			return matches[0]!
+		}
+		async function page(id: string, start: number) {
+			const row = source(id)
+			if (row && start >= row.item_count) return []
+			return api.items(
+				row,
+				start,
+				Math.min(256, row ? row.item_count - start : 256),
+			)
+		}
+		if (r.action === 'search') {
+			const items = await page(r.album, r.offset)
+			const found = items.flatMap((p, i) => {
+				const hash = fingerprint(r.album, p)
+				if (!hash) return []
+				const day =
+					positive(p.time) && p.time < 253402300800
+						? new Date(p.time * 1000).toISOString().slice(0, 10)
+						: null
+				const place = captionPlace(p.additional)
+				if (
+					(r.from && (!day || day < r.from)) ||
+					(r.to && (!day || day > r.to)) ||
+					(r.place && !place?.toLowerCase().includes(r.place.toLowerCase()))
+				)
+					return []
+				const offset = r.offset + i
+				return [
+					{ photo: r.album + '.' + offset + '.' + hash, offset, day, place },
+				]
+			})
+			return {
+				photos: found,
+				next: items.length === 256 ? r.offset + 256 : null,
+			}
+		}
+		const target = r.action === 'create' ? undefined : source(r.album)
+		if (r.action !== 'create' && (!target || !editable(target))) throw Error()
+		const ids = new Set<number>()
+		if ('photos' in r) {
+			reason = 'photo'
+			// Positions are hints. Only a matching fingerprint can authorize membership.
+			const pages = new Map<string, Map<string, number>>()
+			for (const token of r.photos) {
+				const [id, pos, hash] = token.split('.') as [string, string, string]
+				if (r.action === 'remove' && id !== r.album) throw Error()
+				const start = Math.floor(Number(pos) / 256) * 256
+				let found: number | undefined
+				for (const delta of [0, -1, 1, -2, 2]) {
+					const offset = start + delta * 256
+					if (offset < 0 || offset >= 1000000) continue
+					const key = id + '.' + offset
+					let index = pages.get(key)
+					if (!index) {
+						fresh()
+						index = new Map()
+						for (const item of await page(id, offset)) {
+							const fp = fingerprint(id, item)
+							if (fp) index.set(fp, item.id)
+						}
+						pages.set(key, index)
+					}
+					found = index.get(hash)
+					if (found !== undefined) break
+				}
+				if (found === undefined) throw Error()
+				ids.add(found)
+			}
+		}
+		reason = 'recipient'
+		let uid = recipient
 		if (r.action === 'create') {
+			const owner = paired.additional?.sharing_info?.owner?.name
+			if (owner) {
+				const matches = (await api.users()).filter(
+					(u) => u.type === 'user' && u.name === owner,
+				)
+				if (matches.length !== 1) throw Error()
+				uid = matches[0]!.id
+			}
+			if (
+				!positive(uid) ||
+				!positive(paired.owner_user_id) ||
+				me === paired.owner_user_id
+			)
+				throw Error()
+		}
+		reason = 'unavailable'
+		const result: Receipt = { state: 'uncertain' }
+		async function begin() {
+			fresh()
+			journal.receipts[receipt] = result
+			await persist(journal)
+			fresh()
+			sent = true
+		}
+		if (r.action === 'create') {
+			await begin()
 			const created = await api.create(r.name, [...ids])
 			if (
 				!created ||
@@ -245,6 +294,7 @@ export async function manage(
 				throw Error()
 			result.album = id
 		} else {
+			reason = 'ownership'
 			const before = (await owned()).find(
 				(a) =>
 					handle(a) === r.album &&
@@ -254,7 +304,8 @@ export async function manage(
 					a.item_count === target!.item_count,
 			)
 			if (!before) throw Error()
-			fresh()
+			reason = 'unavailable'
+			await begin()
 			if (r.action === 'delete') await api.delete(before.id)
 			else if (r.action === 'rename') await api.rename(before.id, r.name)
 			else await api[r.action](before.id, [...ids])
@@ -277,9 +328,14 @@ export async function manage(
 			result.album = r.album
 		}
 		result.state = 'confirmed'
+		await persist(journal)
+		return result
 	} catch {
-		return { state: 'uncertain' }
+		if (sent) return { state: 'uncertain' as const }
+		if (!receipt || r.action === 'status' || previous) throw Error()
+		const rejected: Receipt = { state: 'rejected', reason }
+		journal.receipts[receipt] = rejected
+		await persist(journal).catch(() => {})
+		return rejected
 	}
-	await persist(journal)
-	return result
 }

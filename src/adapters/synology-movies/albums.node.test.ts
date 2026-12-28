@@ -1,3 +1,4 @@
+import { albumProbe } from './album-probe.ts'
 import { test, expect } from 'vitest'
 import { albumApi } from './album-api.ts'
 import { manage, handle, type Journal } from './albums.ts'
@@ -9,7 +10,9 @@ function fixture() {
 		owner_user_id: 10,
 		passphrase: binding.share,
 		additional: { sharing_info: { owner: { name: 'viewer' } } },
-		item_count: 2,
+		get item_count() {
+			return source.length
+		},
 	}
 	const item = (id: number) => ({
 		id,
@@ -21,6 +24,7 @@ function fixture() {
 		},
 	})
 	const source = [item(11), item(12)]
+	const reads: number[] = []
 	const writes: string[] = []
 	const row = {
 		id: 2,
@@ -63,9 +67,12 @@ function fixture() {
 									? [frame]
 									: [],
 					})
+				reads.push(value('offset'))
 				return ok({
-					list:
-						value('passphrase') === row.passphrase ? members.map(item) : source,
+					list: (value('passphrase') === row.passphrase
+						? members.map(item)
+						: source
+					).slice(value('offset'), value('offset') + value('limit')),
 				})
 			}
 			writes.push(api + '.' + method)
@@ -121,11 +128,11 @@ function fixture() {
 			async () => {},
 		)
 	const team = opaque('home.team.v1', 1, binding.share)
-	const search = async (album = team) => {
+	const search = async (album = team, offset = 0) => {
 		const result = await run({
 			action: 'search',
 			album,
-			offset: 0,
+			offset,
 			from: '2026-01-01',
 			place: 'denver',
 		})
@@ -134,6 +141,13 @@ function fixture() {
 	}
 	return {
 		run,
+		api,
+		binding,
+		item,
+		frame,
+		reads,
+		team,
+		members: () => members,
 		search,
 		row,
 		journal,
@@ -165,7 +179,9 @@ test('closed DSM methods, owner check, one private viewer and non-destructive re
 	).toMatchObject({ state: 'confirmed' })
 	const rename = { action: 'rename', album, key: key(), name: 'Trip' }
 	f.row.owner_user_id = 30
-	await expect(f.run(rename)).rejects.toThrow()
+	expect(await f.run({ ...rename, key: key() })).toMatchObject({
+		state: 'rejected',
+	})
 	f.row.owner_user_id = 20
 	f.lose()
 	await f.run(rename)
@@ -191,15 +207,18 @@ test('lost pairing, stale offset, expired grant and unregistered owned album fai
 	const f = fixture()
 	const photos = await f.search()
 	const create = { action: 'create', key: key(), name: 'Weekend', photos }
-	await expect(f.run(create, Date.now() - 1)).rejects.toThrow()
+	expect(await f.run({ ...create, key: key() }, Date.now() - 1)).toEqual({
+		state: 'rejected',
+		reason: 'expired',
+	})
 	f.source.shift()
-	await expect(f.run(create)).rejects.toThrow()
+	expect(await f.run(create)).toEqual({ state: 'rejected', reason: 'photo' })
 	expect(f.writes).toEqual([])
-	await f.run({ ...create, photos: await f.search() })
+	await f.run({ ...create, key: key(), photos: await f.search() })
 	f.journal.created = {}
 	await expect(
 		f.run({ action: 'delete', album: handle(f.row), key: key() }),
-	).rejects.toThrow()
+	).resolves.toEqual({ state: 'rejected', reason: 'ownership' })
 	f.unpair()
 	await expect(f.search()).rejects.toThrow()
 	expect(f.writes).toHaveLength(3)
@@ -219,4 +238,52 @@ test('unexpected sharing policy stops before invitation and preserves an uncerta
 		state: 'uncertain',
 	})
 	expect(f.writes).toHaveLength(2)
+})
+for (const source of ['team', 'incoming'] as const) {
+	for (const shift of [-2, 2])
+		test(source + ' moved by ' + shift, async () => {
+			const f = fixture()
+			f.source.push(...Array.from({ length: 600 }, (_, i) => f.item(i + 13)))
+			const album = source === 'team' ? f.team : handle(f.frame)
+			const offset = shift > 0 ? 254 : 256
+			const photos = (await f.search(album, offset)).slice(0, 2)
+			const expected = f.source.slice(offset, offset + 2).map((p) => p.id)
+			f.reads.length = 0
+			if (shift > 0) f.source.unshift(f.item(1), f.item(2))
+			else f.source.splice(0, 2)
+			expect(
+				await f.run({ action: 'create', key: key(), name: 'Test', photos }),
+			).toMatchObject({ state: 'confirmed' })
+			expect(f.members()).toEqual(expected)
+			expect(f.reads).toEqual(shift > 0 ? [0, 256] : [256, 0])
+		})
+	test(
+		source + ' probe preserves original and cleans up on lost rename',
+		async () => {
+			for (const lost of [false, true]) {
+				const f = fixture()
+				if (lost) f.lose()
+				const result = await albumProbe(f.binding, f.api, source)
+				expect(result.failed).toBe(lost ? 'rename' : 'none')
+				expect(result.originalPresent && result.deleted).toBe(true)
+				if (!lost)
+					expect(
+						Object.values(result).every((v) => v === true || v === 'none'),
+					).toBe(true)
+			}
+		},
+	)
+}
+test('missing recipient rejects before any mutation', async () => {
+	const f = fixture()
+	f.frame.additional.sharing_info.owner.name = ''
+	expect(
+		await f.run({
+			action: 'create',
+			key: key(),
+			name: 'Test',
+			photos: await f.search(),
+		}),
+	).toEqual({ state: 'rejected', reason: 'recipient' })
+	expect(f.writes).toEqual([])
 })

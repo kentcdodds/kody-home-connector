@@ -1,3 +1,4 @@
+import { albumProbe } from './album-probe.ts'
 import { manage, type Journal } from './albums.ts'
 import { albumApi } from './album-api.ts'
 import { parentPort, workerData } from 'node:worker_threads'
@@ -186,6 +187,20 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
+	if (action === 'album_probe') {
+		const source = z.enum(['team', 'incoming']).parse(args.source)
+		const recipient = await readFile(path + '.recipient', 'utf8').then(
+			Number,
+			() => undefined,
+		)
+		check(job)
+		return albumProbe(
+			state.binding,
+			albumApi(state.binding, job.signal),
+			source,
+			recipient,
+		)
+	}
 	if (action === 'album' && state.authority && state.enabled) {
 		const response = await fetch(state.authority, {
 			method: 'POST',

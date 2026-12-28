@@ -3802,6 +3802,8 @@ export function createHomeConnectorMcpServer(input: {
 	if (input.movies) {
 		for (const [action, description] of Object.entries({
 			status: 'Read listener and pairing state.',
+			album_probe:
+				'Operator only. Create, privately share, edit and delete one temporary album. Check that its original photo survives.',
 			album:
 				'Redeem one short-lived, single-action album grant with the paired authority.',
 			prepare: 'Create an encrypted setup key for a trusted Photos reader.',
@@ -3820,11 +3822,13 @@ export function createHomeConnectorMcpServer(input: {
 					title: 'Synology Photos movies ' + action,
 					description,
 					...buildToolInputSchema(
-						action === 'bind'
-							? { envelope: z.string().max(8192) }
-							: action === 'register' || action === 'album'
-								? { ticket: z.string().regex(/^hr1_[a-f0-9]{64}$/) }
-								: {},
+						action === 'album_probe'
+							? { source: z.enum(['team', 'incoming']) }
+							: action === 'bind'
+								? { envelope: z.string().max(8192) }
+								: action === 'register' || action === 'album'
+									? { ticket: z.string().regex(/^hr1_[a-f0-9]{64}$/) }
+									: {},
 					),
 				},
 				async (args) => {
