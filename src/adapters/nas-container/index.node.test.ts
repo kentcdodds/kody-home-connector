@@ -70,6 +70,18 @@ function createInspect(input?: {
 	}
 }
 
+test('recreate inherits image defaults and drops stale build metadata', () => {
+	const old = createImage()
+	old.Config!.Env = ['APP_COMMIT_SHA=old', 'DEFAULT=old', 'PORT=1234']
+	const container = createInspect({
+		env: ['APP_COMMIT_SHA=older', 'DEFAULT=old', 'PORT=4321', 'EXTRA=a=b'],
+	})
+	expect(buildCreateBodyFromInspect(container, 'next', old).Env).toEqual([
+		'PORT=4321',
+		'EXTRA=a=b',
+	])
+})
+
 function createImage(input?: {
 	id?: string
 	tags?: Array<string>

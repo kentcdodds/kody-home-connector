@@ -135,7 +135,13 @@ export function buildCreateBodyFromInspect(
 		Tty: config.Tty,
 		OpenStdin: config.OpenStdin,
 		StdinOnce: config.StdinOnce,
-		Env: config.Env,
+		// Docker merges image defaults into inspect. Preserve only overrides.
+		// A previous updater may already have copied an older build revision.
+		Env: config.Env?.filter(
+			(entry) =>
+				!oldImage?.Config?.Env?.includes(entry) &&
+				!entry.startsWith('APP_COMMIT_SHA='),
+		),
 		Healthcheck: config.Healthcheck,
 		ArgsEscaped: config.ArgsEscaped,
 		Image: imageRef,
