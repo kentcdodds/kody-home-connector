@@ -139,9 +139,9 @@ export async function albumProbe(
 			report.removed = await change({ action: 'remove', photos: [member] })
 			step = 'add'
 			report.added = await change({ action: 'add', photos: [photo] })
-		} catch {
+		} catch (error) {
 			failed = step
-			code = api.code()
+			code = (error as { code?: number }).code ?? api.code()
 		}
 		try {
 			step = 'delete'

@@ -42,7 +42,8 @@ function fixture() {
 	let paired = true,
 		exists = false,
 		timeout = false,
-		drop = false
+		drop = false,
+		refuse = false
 	let members: number[] = []
 	const older: object[] = []
 	const api = albumApi(
@@ -95,6 +96,8 @@ function fixture() {
 				return ok({ passphrase: row.passphrase })
 			}
 			if (method === 'update') {
+				if (refuse)
+					return Response.json({ success: false, error: { code: 801 } })
 				const grant = value('permission')[0]
 				expect(grant).toEqual({
 					action: 'update',
@@ -166,6 +169,7 @@ function fixture() {
 		unpair: () => (paired = false),
 		lose: () => (timeout = true),
 		drop: () => (drop = true),
+		refuse: () => (refuse = true),
 	}
 }
 const key = () => crypto.randomUUID()
@@ -394,4 +398,20 @@ test('a grant from a slightly fast clock works, and an album past the first 1000
 	expect(
 		await f.run({ action: 'delete', album: handle(f.row), key: key() }),
 	).toMatchObject({ state: 'confirmed' })
+})
+
+test('the probe reports why DSM refused, even after later reads succeed', async () => {
+	const refused = fixture()
+	refused.refuse()
+	expect(await albumProbe(refused.binding, refused.api, 'team')).toMatchObject({
+		failed: 'sharing',
+		code: 801,
+		deleted: true,
+	})
+	const f = fixture()
+	expect(
+		await albumProbe(f.binding, f.api, 'team', undefined, async () => {
+			throw Object.assign(Error(), { code: 803 })
+		}),
+	).toMatchObject({ failed: 'picture', code: 803, deleted: true })
 })

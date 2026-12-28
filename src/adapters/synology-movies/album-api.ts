@@ -32,6 +32,11 @@ type Reply = {
 	passphrase?: string
 }
 
+export function dsmCode(reply: unknown) {
+	const code = (reply as { error?: { code?: unknown } } | null)?.error?.code
+	return Number.isSafeInteger(code) ? (code as number) : undefined
+}
+
 /** Every album, in pages. An endless or enormous list fails instead of truncating. */
 export async function everyAlbum<T>(page: (offset: number) => Promise<T[]>) {
 	const all: T[] = []
@@ -83,9 +88,8 @@ export function albumApi(
 		}
 		const reply = JSON.parse(Buffer.concat(chunks).toString())
 		const errors = reply.data?.error_list
-		code = Number.isSafeInteger(reply.error?.code)
-			? reply.error.code
-			: undefined
+		// Keep the last failure. Reads that follow it must not hide the cause.
+		code = dsmCode(reply) ?? code
 		if (
 			reply.success !== true ||
 			(errors !== undefined && (!Array.isArray(errors) || errors.length)) ||

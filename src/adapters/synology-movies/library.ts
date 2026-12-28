@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { clean } from './jpeg.ts'
 import { captionPlace } from './caption-place.ts'
-import { everyAlbum } from './album-api.ts'
+import { everyAlbum, dsmCode } from './album-api.ts'
 import type { Geography } from './place.ts'
 import type { Movie } from './gateway.ts'
 
@@ -267,8 +267,14 @@ export function library(
 				!response.body ||
 				!/^image\/jpeg(;|$)/i.test(response.headers.get('content-type') ?? '')
 			) {
-				await response.body?.cancel()
-				throw Error()
+				// DSM answers 200 with a short JSON error. Keep only its number.
+				const short = Number(response.headers.get('content-length')) || Infinity
+				const code =
+					short < 1000 &&
+					/json/i.test(response.headers.get('content-type') ?? '')
+						? await response.json().then(dsmCode, () => undefined)
+						: void (await response.body?.cancel())
+				throw Object.assign(Error(), { code })
 			}
 			return response.body
 		}
