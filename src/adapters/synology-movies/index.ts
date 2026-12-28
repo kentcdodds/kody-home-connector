@@ -31,7 +31,10 @@ export function movies(config: HomeConnectorConfig) {
 	return async (action: string, args: Record<string, unknown>) => {
 		if (!worker && action === 'status' && !existsSync(path))
 			return { prepared: false, bound: false, enabled: false }
-		if (!worker && action !== 'prepare' && !existsSync(path)) return
+		if (!worker && action !== 'prepare' && !existsSync(path))
+			return action === 'album_probe'
+				? { failed: 'pairing', paired: false }
+				: undefined
 		if (!config.sharedSecret || pending.size >= 32) return
 		if (!worker) start()
 		return new Promise<Record<string, unknown> | undefined>((resolve) => {
@@ -55,7 +58,12 @@ export function movies(config: HomeConnectorConfig) {
 			function complete(value?: Record<string, unknown>) {
 				clearTimeout(timer)
 				pending.delete(id)
-				resolve(value)
+				resolve(
+					value ??
+						(action === 'album_probe'
+							? { failed: 'worker', paired: false }
+							: undefined),
+				)
 			}
 			pending.set(id, complete)
 			child.postMessage({ id, action, args, deadline })

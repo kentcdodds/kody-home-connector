@@ -4,6 +4,7 @@ import { manage, type Journal, handle } from './albums.ts'
 
 type Step =
 	| 'pairing'
+	| 'recipient'
 	| 'source'
 	| 'create'
 	| 'listed'
@@ -38,10 +39,10 @@ export async function albumProbe(
 	try {
 		const journal: Journal = { created: {}, receipts: {} }
 		const actor = 'a'.repeat(64)
-		const request = async (input: object) =>
+		const request = async (input: object, client = api) =>
 			manage(
 				binding,
-				api,
+				client,
 				{ kind: 'album', actor, until: Date.now() + 19000, request: input },
 				journal,
 				async () => {},
@@ -56,9 +57,10 @@ export async function albumProbe(
 			if (!('photos' in data) || !data.photos) throw Error()
 			return data.photos[0]?.photo
 		}
-		const photo = await first(source)
-		step = 'source'
+		await request({ action: 'catalog' })
 		report.paired = true
+		step = 'source'
+		const photo = await first(source)
 		if (!photo) throw Error()
 		report.source = true
 		const name = 'Album probe ' + crypto.randomUUID()
@@ -67,25 +69,33 @@ export async function albumProbe(
 		if (!me) throw Error()
 		let created: number | undefined
 		const create = api.create
-		api.create = async (...args) => {
-			const a = await create(...args)
-			if (
-				a &&
-				Number.isSafeInteger(a.id) &&
-				a.id > 0 &&
-				!prior.some((old) => old.id === a.id)
-			)
-				created = a.id
-			return a
+		const probeApi = {
+			...api,
+			create: async (...args: Parameters<typeof create>) => {
+				const a = await create(...args)
+				if (
+					a &&
+					Number.isSafeInteger(a.id) &&
+					a.id > 0 &&
+					!prior.some((old) => old.id === a.id)
+				)
+					created = a.id
+				return a
+			},
 		}
 		try {
 			step = 'create'
-			const result = await request({
-				action: 'create',
-				key: crypto.randomUUID(),
-				name,
-				photos: [photo],
-			})
+			const result = await request(
+				{
+					action: 'create',
+					key: crypto.randomUUID(),
+					name,
+					photos: [photo],
+				},
+				probeApi,
+			)
+			if ('reason' in result && result.reason === 'recipient')
+				step = 'recipient'
 			if (!created) throw Error()
 			step = 'listed'
 			report.listed =

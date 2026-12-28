@@ -141,6 +141,8 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			job,
 		)
 	}
+	if (action === 'album_probe' && !state?.binding)
+		return { failed: 'pairing', paired: false }
 	if (!state) throw Error()
 	if (action === 'prepare' || action === 'public_key')
 		return {
@@ -252,6 +254,10 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 	throw Error()
 }
 let queue = Promise.resolve()
+// Registration normally runs independently to meet its short playback deadline.
+// An operator probe is exclusive even with respect to in-flight registrations.
+const registrations = new Set<Promise<void>>()
+let probes = 0
 const active = new Map<number, AbortController>()
 parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 	if (cancel) {
@@ -278,6 +284,20 @@ parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 			active.delete(id)
 		}
 	}
-	if (action === 'register') void run()
-	else queue = queue.then(run)
+	if (action === 'album_probe') {
+		probes++
+		const prior = [...registrations]
+		queue = queue.then(async () => {
+			try {
+				await Promise.all(prior)
+				await run()
+			} finally {
+				probes--
+			}
+		})
+	} else if (action === 'register' && !probes) {
+		const job = run()
+		registrations.add(job)
+		void job.finally(() => registrations.delete(job))
+	} else queue = queue.then(run)
 })
