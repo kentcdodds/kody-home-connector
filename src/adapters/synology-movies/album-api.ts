@@ -160,57 +160,6 @@ export function albumApi(
 				),
 				limit,
 			),
-		// Every known way to ask for one album's first items, for the probe only.
-		shapes: async (id: number, passphrase: string) => {
-			const thumbnail = { additional: ['thumbnail'] }
-			const out: Record<string, unknown> = {}
-			for (const [name, version, fields] of [
-				['number7', 7, { album_id: id, ...thumbnail }],
-				['number1', 1, { album_id: id, ...thumbnail }],
-				[
-					'number7sorted',
-					7,
-					{
-						album_id: id,
-						sort_by: 'takentime',
-						sort_direction: 'desc',
-						...thumbnail,
-					},
-				],
-				[
-					'number7places',
-					7,
-					{ album_id: id, additional: ['thumbnail', 'address', 'gps'] },
-				],
-				['share7', 7, { passphrase, ...thumbnail }],
-				['share1', 1, { passphrase, ...thumbnail }],
-			] as const) {
-				code = undefined
-				const rows = await list<PhotoRow>(
-					call(
-						'.Browse.Item',
-						'list',
-						{ offset: 0, limit: 5, ...fields },
-						version,
-					),
-				).catch(() => undefined)
-				out[name] = rows
-					? {
-							rows: rows.length,
-							// DSM's own word for the type, such as "photo".
-							kind: /^[a-z_]{1,20}$/.test(rows[0]?.type ?? '')
-								? rows[0]!.type
-								: typeof rows[0]?.type,
-							id: typeof rows[0]?.id,
-							additional: typeof rows[0]?.additional,
-							thumbnail: typeof rows[0]?.additional?.thumbnail,
-							cache: typeof rows[0]?.additional?.thumbnail?.cache_key,
-						}
-					: { code: code ?? null }
-			}
-			code = undefined
-			return out
-		},
 		create: async (name: string, item: number[]) =>
 			(await call(normal, 'create', { name, item })).album,
 		enable: async (album_id: number) =>
