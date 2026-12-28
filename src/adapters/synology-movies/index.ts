@@ -36,17 +36,21 @@ export function movies(config: HomeConnectorConfig) {
 		if (!worker) start()
 		return new Promise<Record<string, unknown> | undefined>((resolve) => {
 			const id = ++serial
-			const timer = setTimeout(
-				() => complete(),
-				action === 'register' ? 2400 : 30000,
-			)
+			const child = worker!
+			const timeout = action === 'register' ? 2400 : 30000
+			// Leave time to close a provisional listener and deliver the reply.
+			const deadline = Date.now() + timeout - 100
+			const timer = setTimeout(() => {
+				child.postMessage({ id, cancel: true })
+				complete()
+			}, timeout)
 			function complete(value?: Record<string, unknown>) {
 				clearTimeout(timer)
 				pending.delete(id)
 				resolve(value)
 			}
 			pending.set(id, complete)
-			worker!.postMessage({ id, action, args })
+			child.postMessage({ id, action, args, deadline })
 		})
 	}
 }

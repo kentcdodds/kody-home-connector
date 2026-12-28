@@ -25,7 +25,12 @@ export function opaque(domain: string, id: number, value: string) {
 		.update(JSON.stringify([domain, id, value]))
 		.digest('hex')
 }
-export function library(binding: Binding, transport = fetch, now = Date.now) {
+export function library(
+	binding: Binding,
+	transport = fetch,
+	now = Date.now,
+	signal?: AbortSignal,
+) {
 	const Cookie = 'id=' + binding.sid
 	async function list<T>(
 		api: string,
@@ -35,7 +40,9 @@ export function library(binding: Binding, transport = fetch, now = Date.now) {
 		const r = await transport(endpoint, {
 			method: 'POST',
 			redirect: 'error',
-			signal: AbortSignal.timeout(4500),
+			signal: signal
+				? AbortSignal.any([signal, AbortSignal.timeout(4500)])
+				: AbortSignal.timeout(4500),
 			headers: { Cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
 			body: new URLSearchParams({
 				api,
@@ -179,7 +186,9 @@ export function library(binding: Binding, transport = fetch, now = Date.now) {
 			const r = await transport(target, {
 				method: 'GET',
 				redirect: 'error',
-				signal: AbortSignal.timeout(4500),
+				signal: signal
+					? AbortSignal.any([signal, AbortSignal.timeout(4500)])
+					: AbortSignal.timeout(4500),
 				headers: {
 					Cookie: 'id=' + binding.sid,
 					Range: 'bytes=' + start + '-' + end,
@@ -241,7 +250,7 @@ export function library(binding: Binding, transport = fetch, now = Date.now) {
 					chunks.push(
 						await file.read(start, Math.min(file.size - 1, start + 262143)),
 					)
-				await decode(Buffer.concat(chunks))
+				await decode(Buffer.concat(chunks), signal)
 				return { status: 206, exactRange: true, audio: true, video: true }
 			}
 			if (page.length < 100) break
@@ -250,7 +259,8 @@ export function library(binding: Binding, transport = fetch, now = Date.now) {
 	}
 	return { resolve, probe }
 }
-export async function decode(bytes: Buffer) {
+export async function decode(bytes: Buffer, signal?: AbortSignal) {
+	signal?.throwIfAborted()
 	const child = spawn(
 		'ffmpeg',
 		[
@@ -275,6 +285,7 @@ export async function decode(bytes: Buffer) {
 		],
 		{
 			stdio: ['pipe', 'pipe', 'ignore'],
+			signal,
 			timeout: 10000,
 			killSignal: 'SIGKILL',
 		},

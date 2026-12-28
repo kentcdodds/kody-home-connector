@@ -1,6 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { networkInterfaces } from 'node:os'
-import { readFile, writeFile, rename, rm } from 'node:fs/promises'
+import { renameSync } from 'node:fs'
+import { readFile, writeFile, rm } from 'node:fs/promises'
 import {
 	createDecipheriv,
 	createPublicKey,
@@ -25,14 +26,31 @@ let state: State | undefined
 let listener: Awaited<ReturnType<typeof listen>> | undefined
 let service: ReturnType<typeof gateway> | undefined
 let host = ''
-async function save(next: State) {
+type Job = { signal: AbortSignal; deadline: number }
+function check(job?: Job) {
+	if (!job) return
+	job.signal.throwIfAborted()
+	if (Date.now() >= job.deadline) throw Error()
+}
+async function save(next: State, job: Job) {
+	check(job)
 	const value = encryptSecret({
 		value: JSON.stringify(next),
 		sharedSecret,
 		missingSecretMessage: 'Storage unavailable',
 	})
-	await writeFile(path + '.new', value, { mode: 0o600, flag: 'w' })
-	await rename(path + '.new', path)
+	try {
+		await writeFile(path + '.new', value, {
+			mode: 0o600,
+			flag: 'w',
+			signal: job.signal,
+		})
+		check(job)
+		renameSync(path + '.new', path)
+	} catch (error) {
+		await rm(path + '.new', { force: true })
+		throw error
+	}
 	state = next
 }
 async function stop() {
@@ -44,7 +62,8 @@ async function stop() {
 		await new Promise<void>((resolve) => old.server.close(() => resolve()))
 	}
 }
-async function start() {
+async function start(job?: Job, enable = false) {
+	check(job)
 	if (!state?.binding || !state.authority) throw Error()
 	const { binding, authority } = state
 	const routes = await readFile('/proc/net/route', 'utf8')
@@ -77,9 +96,18 @@ async function start() {
 			return response.json()
 		},
 	})
+	check(job)
 	await stop()
-	listener = await listen(host, next)
-	service = next
+	check(job)
+	listener = await listen(host, next, 9443, job?.signal)
+	try {
+		check(job)
+		if (enable && job) await save({ ...state, enabled: true }, job)
+		service = next
+	} catch (error) {
+		await stop()
+		throw error
+	}
 }
 try {
 	const saved = await readFile(path, 'utf8')
@@ -90,7 +118,8 @@ try {
 	/* Missing, unreadable or unavailable means disabled. */
 }
 
-async function command(action: string, args: Record<string, string>) {
+async function command(action: string, args: Record<string, string>, job: Job) {
+	check(job)
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
@@ -103,9 +132,12 @@ async function command(action: string, args: Record<string, string>) {
 		const { privateKey } = await promisify(generateKeyPair)('rsa', {
 			modulusLength: 3072,
 		})
-		await save({
-			key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
-		})
+		await save(
+			{
+				key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+			},
+			job,
+		)
 	}
 	if (!state) throw Error()
 	if (action === 'prepare' || action === 'public_key')
@@ -148,21 +180,21 @@ async function command(action: string, args: Record<string, string>) {
 				state.authority !== authority.href)
 		)
 			throw Error()
-		await save({ ...state, binding, authority: authority.href })
-		if (state.enabled) await start()
+		await save({ ...state, binding, authority: authority.href }, job)
+		if (state.enabled) await start(job)
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
-	if (action === 'probe') return library(state.binding).probe()
-	if (action === 'enable') {
-		await library(state.binding).probe()
-		await start()
-		try {
-			await save({ ...state, enabled: true })
-		} catch {
-			await stop()
-			throw Error()
-		}
+	if (action === 'probe' || action === 'enable') {
+		const result = await library(
+			state.binding,
+			fetch,
+			Date.now,
+			job.signal,
+		).probe()
+		check(job)
+		if (action === 'probe') return result
+		await start(job, true)
 		return { enabled: true }
 	}
 	if (action === 'register' && listener && service) {
@@ -173,12 +205,30 @@ async function command(action: string, args: Record<string, string>) {
 	throw Error()
 }
 let queue = Promise.resolve()
-parentPort!.on('message', ({ id, action, args }) => {
+const active = new Map<number, AbortController>()
+parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
+	if (cancel) {
+		active.get(id)?.abort()
+		return
+	}
+	const controller = new AbortController()
+	active.set(id, controller)
+	const timer = setTimeout(
+		() => controller.abort(),
+		Math.max(0, deadline - Date.now()),
+	)
 	const run = async () => {
 		try {
-			parentPort!.postMessage({ id, value: await command(action, args) })
+			const value = await command(action, args, {
+				signal: controller.signal,
+				deadline,
+			})
+			parentPort!.postMessage({ id, value })
 		} catch {
 			parentPort!.postMessage({ id })
+		} finally {
+			clearTimeout(timer)
+			active.delete(id)
 		}
 	}
 	if (action === 'register') void run()

@@ -162,6 +162,16 @@ export function gateway({
 					},
 				})
 			}
+			if (pathname === '/renew' && req.method === 'POST') {
+				const stream = streams.get(id)
+				if (!stream || now() >= stream.deadline) return empty(403)
+				// Check again before playing even if the decoder has buffered bytes.
+				if (!stream.page.pending && stream.page.checkAt < stream.page.until)
+					stream.page.checkAt = now()
+				if (await check(stream.page)) return empty(204)
+				streams.delete(id)
+				return empty(403)
+			}
 			if (pathname !== '/range' || req.method !== 'GET') return empty(404)
 			const stream = streams.get(id)
 			if (!stream || now() >= stream.deadline || !(await check(stream.page))) {

@@ -20,5 +20,7 @@ verifies exact ranges and decodes a short video and audio sample. Check
 `synology_movies_register`. It must relay the returned address, SHA-256 SPKI pin
 and one-use ticket over its authenticated client connection. Never log tool
 payloads, headers or upstream request targets. Playback uses POST /open and GET
-/range with bearer headers. Restart or renewal clears outstanding leases. Use
+/range with bearer headers. While paused, send POST /renew with the playback
+bearer every 40 seconds and again before resuming. Require 204 to continue.
+Restart or rebinding clears outstanding leases. Use
 `synology_movies_disable` to close the listener and delete the local pairing.

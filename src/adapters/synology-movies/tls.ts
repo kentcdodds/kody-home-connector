@@ -6,27 +6,31 @@ import { isIPv4 } from 'node:net'
 import { once } from 'node:events'
 import type { gateway } from './gateway.ts'
 
-export async function identity(host: string) {
+export async function identity(host: string, signal?: AbortSignal) {
 	if (!isIPv4(host)) throw Error()
-	const { stdout } = await promisify(execFile)('openssl', [
-		'req',
-		'-x509',
-		'-newkey',
-		'ec',
-		'-pkeyopt',
-		'ec_paramgen_curve:P-256',
-		'-nodes',
-		'-days',
-		'3650',
-		'-subj',
-		'/CN=movies',
-		'-addext',
-		'subjectAltName=IP:' + host,
-		'-keyout',
-		'-',
-		'-out',
-		'-',
-	])
+	const { stdout } = await promisify(execFile)(
+		'openssl',
+		[
+			'req',
+			'-x509',
+			'-newkey',
+			'ec',
+			'-pkeyopt',
+			'ec_paramgen_curve:P-256',
+			'-nodes',
+			'-days',
+			'3650',
+			'-subj',
+			'/CN=movies',
+			'-addext',
+			'subjectAltName=IP:' + host,
+			'-keyout',
+			'-',
+			'-out',
+			'-',
+		],
+		{ signal },
+	)
 	const at = stdout.indexOf('-----BEGIN CERTIFICATE-----')
 	const cert = stdout.slice(at),
 		key = stdout.slice(0, at)
@@ -45,8 +49,10 @@ export async function listen(
 	host: string,
 	serve: ReturnType<typeof gateway>,
 	port = 9443,
+	signal?: AbortSignal,
 ) {
-	const { key, cert, pin } = await identity(host)
+	const { key, cert, pin } = await identity(host, signal)
+	signal?.throwIfAborted()
 	let active = 0
 	const server = createServer(
 		{
@@ -64,7 +70,8 @@ export async function listen(
 				req.headers['transfer-encoding'] ||
 				(req.headers['content-length'] ?? '0') !== '0' ||
 				!(
-					(req.url === '/open' && req.method === 'POST') ||
+					((req.url === '/open' || req.url === '/renew') &&
+						req.method === 'POST') ||
 					(req.url === '/range' && req.method === 'GET')
 				)
 			) {

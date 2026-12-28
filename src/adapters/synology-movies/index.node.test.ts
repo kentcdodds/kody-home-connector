@@ -90,6 +90,20 @@ function fixture() {
 		},
 	}
 }
+test('a paused stream renews past its initial deadline and a revoked resume fails', async () => {
+	const f = fixture()
+	const opened = await f.call('open', await f.register())
+	const lease = opened.headers.get('x-playback')!
+	for (let i = 0; i < 3; i++) {
+		f.advance(40000)
+		expect((await f.call('renew', lease)).status).toBe(204)
+	}
+	expect((await f.call('range', lease, 'bytes=42-43')).status).toBe(206)
+	f.deny()
+	expect((await f.call('renew', lease)).status).toBe(403)
+	expect((await f.call('range', lease, 'bytes=42-43')).status).toBe(403)
+})
+
 test('one-use open, bounded seeks and revocation', async () => {
 	const f = fixture(),
 		ticket = await f.register()
@@ -201,3 +215,43 @@ for (const team of [true, false])
 		removed = true
 		await expect(file.read(0, 0)).rejects.toThrow()
 	})
+
+test('an expired queued command cannot persist setup', async () => {
+	const { Worker } = await import('node:worker_threads')
+	const { once } = await import('node:events')
+	const dataPath = await mkdtemp(join(tmpdir(), 'movies-'))
+	const path = join(dataPath, 'test.enc')
+	const child = new Worker(new URL('./worker.ts', import.meta.url), {
+		workerData: { path, sharedSecret: randomUUID() },
+		execArgv: [],
+	})
+	try {
+		child.postMessage({
+			id: 1,
+			action: 'prepare',
+			args: {},
+			deadline: Date.now() - 1,
+		})
+		expect(await once(child, 'message')).toEqual([{ id: 1 }])
+		await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' })
+	} finally {
+		await child.terminate()
+		await rm(dataPath, { force: true, recursive: true })
+	}
+})
+
+test('cancelling a probe interrupts the outstanding request', async () => {
+	const controller = new AbortController()
+	const transport: typeof fetch = async (_, init) =>
+		new Promise((_, reject) => {
+			init!.signal!.addEventListener('abort', () => reject(Error('cancelled')))
+		})
+	const probe = library(
+		{ album: 1, share: randomUUID(), sid: randomUUID() },
+		transport,
+		Date.now,
+		controller.signal,
+	).probe()
+	controller.abort()
+	await expect(probe).rejects.toThrow('cancelled')
+})
