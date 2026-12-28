@@ -43,6 +43,8 @@ test('visible pairing, pinned persistent TLS, lease expiry, IME, wake and identi
 	const peer = await identity()
 	const sockets = new Set<TLSSocket>()
 	const commands: number[][] = []
+	let on = false,
+		dreaming = false
 	let shown = '',
 		client = '',
 		edits = 0,
@@ -83,11 +85,21 @@ test('visible pairing, pinned persistent TLS, lease expiry, IME, wake and identi
 		frames(s, (m) => {
 			if (m.msg(1)?.num(1) === 0x267) send(s, { 2: {} })
 			if (m.msg(2)) {
-				send(s, { 40: { 1: 0 } })
+				send(s, { 40: { 1: Number(on) } })
 				send(s, { 8: { 1: 101 } })
 			}
 			if (m.msg(9)?.num(1) === 101) pongs++
-			if (m.msg(10)) commands.push([m.msg(10)!.num(1), m.msg(10)!.num(2)])
+			const key = m.msg(10)
+			if (key) {
+				const code = key.num(1)
+				commands.push([code, key.num(2)])
+				// Sleep and Wakeup are ignored. Only Power changes the display.
+				if (code === 26) {
+					dreaming = on
+					on = true
+					setTimeout(() => send(s, { 40: { 1: Number(on) } }), 100)
+				}
+			}
 			if (m.msg(90)) links++
 			const edit = m.msg(21)
 			if (
@@ -199,7 +211,12 @@ test('visible pairing, pinned persistent TLS, lease expiry, IME, wake and identi
 		expect((await run({ key: 'wake', expires: Date.now() - 1 })).sent).toBe(
 			false,
 		)
-		send(control!, { 40: { 1: 1 } })
+		expect((await status()).on).toBe(false)
+		expect((await run({ key: 'wake' })).sent).toBe(true)
+		await expect.poll(async () => (await status()).on).toBe(true)
+		expect((await run({ key: 'sleep' })).sent).toBe(false)
+		await sleep(2000)
+		expect((await run({ key: 'wake' })).sent).toBe(true)
 		send(control!, { 20: { 1: { 1: 12, 2: 1 }, 2: { 1: 7, 3: 4, 4: 3 } } })
 		await expect.poll(async () => (await status()).editor).toBeTruthy()
 		const editor = (await status()).editor
@@ -215,10 +232,11 @@ test('visible pairing, pinned persistent TLS, lease expiry, IME, wake and identi
 		await sleep(1200)
 		expect((await run({ ...hold, phase: 'keep' })).sent).toBe(false)
 		expect(commands).toEqual([
-			[224, 3],
+			[26, 3],
 			[23, 1],
 			[23, 2],
 		])
+		expect(dreaming).toBe(false)
 		remote.close()
 		remote = await start()
 		await expect.poll(async () => (await status()).state).toBe('ready')
