@@ -1,3 +1,6 @@
+import { albumProbe } from './album-probe.ts'
+import { manage, type Journal } from './albums.ts'
+import { albumApi } from './album-api.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { networkInterfaces } from 'node:os'
 import { renameSync } from 'node:fs'
@@ -18,6 +21,7 @@ import { defaultInterface, listen } from './tls.ts'
 const { path, sharedSecret } = workerData
 type State = {
 	key: string
+	journal?: Journal
 	binding?: Binding
 	authority?: string
 	enabled?: boolean
@@ -121,6 +125,8 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
+		// The recipient belongs to this pairing and must not outlive it.
+		await rm(path + '.recipient', { force: true })
 		state = undefined
 		return { enabled: false }
 	}
@@ -137,6 +143,8 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			job,
 		)
 	}
+	if (action === 'album_probe' && !state?.binding)
+		return { failed: 'pairing', paired: false }
 	if (!state) throw Error()
 	if (action === 'prepare' || action === 'public_key')
 		return {
@@ -178,11 +186,52 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 				state.authority !== authority.href)
 		)
 			throw Error()
+		if (!state.binding) await rm(path + '.recipient', { force: true })
 		await save({ ...state, binding, authority: authority.href }, job)
 		if (state.enabled) await start(job)
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
+	if (action === 'album_probe') {
+		const source = z.enum(['team', 'incoming']).parse(args.source)
+		const recipient = await readFile(path + '.recipient', 'utf8').then(
+			Number,
+			() => undefined,
+		)
+		check(job)
+		return albumProbe(
+			state.binding,
+			albumApi(state.binding, job.signal),
+			source,
+			recipient,
+		)
+	}
+	if (action === 'album' && state.authority && state.enabled) {
+		const response = await fetch(state.authority, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.any([job.signal, AbortSignal.timeout(4000)]),
+			headers: { 'x-home-album-read': args.ticket! },
+		})
+		if (response.status !== 200) throw Error()
+		const grant = await response.json()
+		check(job)
+		const journal = structuredClone(
+			state.journal ?? { created: {}, receipts: {} },
+		)
+		const recipient = await readFile(path + '.recipient', 'utf8').then(
+			Number,
+			() => undefined,
+		)
+		return manage(
+			state.binding,
+			albumApi(state.binding, job.signal),
+			grant,
+			journal,
+			async (next) => save({ ...state!, journal: structuredClone(next) }, job),
+			recipient,
+		)
+	}
 	if (action === 'probe' || action === 'enable') {
 		const result = await library(
 			state.binding,
@@ -208,6 +257,10 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 	throw Error()
 }
 let queue = Promise.resolve()
+// Registration normally runs independently to meet its short playback deadline.
+// An operator probe is exclusive even with respect to in-flight registrations.
+const registrations = new Set<Promise<void>>()
+let probes = 0
 const active = new Map<number, AbortController>()
 parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 	if (cancel) {
@@ -234,6 +287,20 @@ parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 			active.delete(id)
 		}
 	}
-	if (action === 'register') void run()
-	else queue = queue.then(run)
+	if (action === 'album_probe') {
+		probes++
+		const prior = [...registrations]
+		queue = queue.then(async () => {
+			try {
+				await Promise.all(prior)
+				await run()
+			} finally {
+				probes--
+			}
+		})
+	} else if (action === 'register' && !probes) {
+		const job = run()
+		registrations.add(job)
+		void job.finally(() => registrations.delete(job))
+	} else queue = queue.then(run)
 })

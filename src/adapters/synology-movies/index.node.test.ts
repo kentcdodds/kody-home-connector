@@ -5,7 +5,7 @@ import { movies } from './index.ts'
 import { defaultInterface } from './tls.ts'
 import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
 import { randomUUID, randomBytes } from 'node:crypto'
-import { mkdtemp, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -32,7 +32,10 @@ test('off until explicitly prepared, encrypted persistence and no plaintext setu
 			bound: false,
 			enabled: false,
 		})
+		const recipient = join(dataPath, 'synology-movies.enc.recipient')
+		await writeFile(recipient, '7')
 		expect(await run('disable', {})).toEqual({ enabled: false })
+		await expect(readFile(recipient)).rejects.toThrow()
 	} finally {
 		await rm(dataPath, { force: true, recursive: true })
 	}
