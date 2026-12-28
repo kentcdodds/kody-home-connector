@@ -41,8 +41,7 @@ const codes = new Map(
 		rewind: 89,
 		next: 87,
 		previous: 88,
-		wake: 224,
-		sleep: 223,
+		wake: 26,
 		delete: 67,
 		enter: 66,
 	}),
@@ -111,6 +110,7 @@ class Remote {
 	backoff = 1000
 	editor?: Editor
 	on = false
+	wakeAfter = 0
 	features = 615
 	hold?: { id: string; code: number; timer: NodeJS.Timeout }
 	ended = new Set<string>()
@@ -264,8 +264,13 @@ class Remote {
 				return false
 			send(s, { 90: { 1: content.value } })
 		} else if (code) {
+			// Power wakes a sleeping TV but can start a dream on an awake TV.
+			// Allow time for the service to report the transition.
+			if (key === 'wake' && (this.on || performance.now() < this.wakeAfter))
+				return true
 			this.release()
 			send(s, { 10: { 1: code, 2: 3 } })
+			if (key === 'wake') this.wakeAfter = performance.now() + 2000
 		} else return false
 		return true
 	}
