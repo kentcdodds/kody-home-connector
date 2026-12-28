@@ -27,6 +27,7 @@ export async function albumProbe(
 	let step: Step = 'pairing'
 	let failed: Step = 'none'
 	let code: number | undefined
+	let detail: Record<string, unknown> | undefined
 	const report = {
 		paired: false,
 		source: false,
@@ -72,7 +73,21 @@ export async function albumProbe(
 		const prior = await api.albums(false)
 		if (!me) throw Error()
 		let created: number | undefined
+		let made = ''
 		const create = api.create
+		// Static names, counts and types only. Never an identifier or a value.
+		const describe = async (id: number, album: string) => {
+			const incoming = await api.albums(true)
+			const owned = (await api.albums(false)).filter((a) => a.id === id)
+			return {
+				incoming: incoming.filter((a) => a.id === id).length,
+				owned: owned.length,
+				count: owned[0]?.item_count,
+				matching: [...incoming, ...owned].filter((a) => handle(a) === album)
+					.length,
+				...(owned[0] && (await api.shapes(id, owned[0].passphrase))),
+			}
+		}
 		const probeApi = {
 			...api,
 			create: async (...args: Parameters<typeof create>) => {
@@ -114,6 +129,7 @@ export async function albumProbe(
 				throw Error()
 			report.privateViewer = true
 			const album = result.album
+			made = album
 			step = 'readable'
 			const member = await first(album)
 			if (!member) throw Error()
@@ -143,6 +159,9 @@ export async function albumProbe(
 			failed = step
 			// Timeouts and aborts have their own `code`, which isn't DSM's.
 			code = (error as { dsm?: number }).dsm ?? api.code()
+			if (created && (step === 'readable' || step === 'picture'))
+				// Cleanup below must run even when this extra reading fails.
+				detail = await describe(created, made).catch(() => undefined)
 		}
 		try {
 			step = 'delete'
@@ -179,5 +198,10 @@ export async function albumProbe(
 	} catch {
 		if (failed === 'none') failed = step
 	}
-	return { ...report, failed, ...(code !== undefined && { code }) }
+	return {
+		...report,
+		failed,
+		...(code !== undefined && { code }),
+		...(detail && { detail }),
+	}
 }
