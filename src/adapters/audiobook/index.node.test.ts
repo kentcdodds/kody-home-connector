@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { expect, test } from 'vitest'
@@ -282,7 +282,9 @@ test('import writes a flat Title.m4b and reports library status', async () => {
 			title: 'Project Hail Mary',
 		})
 		expect(imported.filename).toBe('Project Hail Mary.m4b')
-		expect(imported.path).toBe(path.join(libraryPath, 'Project Hail Mary.m4b'))
+		expect(imported.path).toBe(
+			path.join(await realpath(libraryPath), 'Project Hail Mary.m4b'),
+		)
 		expect(imported.overwritten).toBe(false)
 		expect(imported.source).toBe('path')
 		expect(await readFile(imported.path, 'utf8')).toBe('fake-m4b-bytes')

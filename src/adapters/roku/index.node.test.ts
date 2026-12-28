@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { delay, http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import {
 	createRokuEcpHandlers,
@@ -678,9 +678,29 @@ test('roku playYouTube does not confirm a new video while a previous YouTube vid
 test('roku playYouTube verification stops at its deadline when status queries are slow', async () => {
 	const config = createConfig()
 	const state = createAppState()
+	// A native timeout can fire just before Date.now() crosses the deadline.
+	// Advance the adapter clock on cancellation, keeping the real abort and
+	// elapsed-time checks. A stuck query must never receive a successful reply.
+	let now = 0
+	let aborted = 0
+	async function stalled({ request }: { request: Request }) {
+		await new Promise<void>((resolve) => {
+			request.signal.addEventListener(
+				'abort',
+				() => {
+					now = 400
+					aborted++
+					resolve()
+				},
+				{ once: true },
+			)
+		})
+		return HttpResponse.error()
+	}
 	const roku = createRokuAdapter({
 		state,
 		config,
+		now: () => now,
 		youTubeVerifyTimeoutMs: 400,
 		youTubeVerifyIntervalMs: 100,
 	})
@@ -694,14 +714,8 @@ test('roku playYouTube verification stops at its deadline when status queries ar
 			discoveryRequests++
 			return undefined
 		}),
-		http.get(`${baseUrl}/query/media-player`, async () => {
-			await delay(3_000)
-			return HttpResponse.xml('<player error="false" state="play" />')
-		}),
-		http.get(`${baseUrl}/query/active-app`, async () => {
-			await delay(3_000)
-			return HttpResponse.xml('<active-app><app>Roku</app></active-app>')
-		}),
+		http.get(`${baseUrl}/query/media-player`, stalled),
+		http.get(`${baseUrl}/query/active-app`, stalled),
 	)
 
 	const startedAt = Date.now()
@@ -710,6 +724,7 @@ test('roku playYouTube verification stops at its deadline when status queries ar
 	})
 	const elapsed = Date.now() - startedAt
 	expect(elapsed).toBeLessThan(1_500)
+	expect(aborted).toBeGreaterThan(0)
 	expect(result).toMatchObject({ launched: true, verified: false })
 	expect(result.warnings.join('\n')).toMatch(
 		/Playback verification query failed: .*time budget ran out/,
