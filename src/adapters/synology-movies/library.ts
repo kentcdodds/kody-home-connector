@@ -9,6 +9,8 @@ import type { Movie } from './gateway.ts'
 // accept a destination from a client. Keep credentials on loopback.
 const endpoint = 'http://127.0.0.1:5000/webapi/entry.cgi'
 export class MissingShare extends Error {}
+// The pairing itself is gone, so no album on this listener may be served.
+export class MissingPairing extends MissingShare {}
 // The share still exists, but became shorter than the position in a lease.
 class PastEnd extends Error {}
 export type Binding = { sid: string; album: number; share: string }
@@ -117,7 +119,7 @@ export function library(
 				(s) => s.id === binding.album && s.passphrase === binding.share,
 			)
 		)
-			throw new MissingShare()
+			throw new MissingPairing()
 		const team = album === teamAlbum
 		const share = eligible.find(
 			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,

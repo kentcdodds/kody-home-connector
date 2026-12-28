@@ -1,6 +1,8 @@
 import { test, expect } from 'vitest'
 import { gateway } from './gateway.ts'
-import { library, opaque, MissingShare } from './library.ts'
+import { clean } from './jpeg.ts'
+import { library, opaque, MissingPairing, MissingShare } from './library.ts'
+import { captionPlace } from './caption-place.ts'
 
 const album = opaque('home.album.v1', 1, 'sample')
 const proof = 'hr1_' + '0'.repeat(64)
@@ -212,4 +214,86 @@ test('a renewal in flight cannot restore a removed share', async () => {
 	finish()
 	await new Promise((resolve) => setImmediate(resolve))
 	expect((await get(0)).status).toBe(403)
+})
+
+function shared(photo: (album: string, position: number) => Promise<null>) {
+	const clock = { now: 0 }
+	const other = opaque('home.album.v1', 2, 'other')
+	const service = gateway({
+		now: () => clock.now,
+		async resolve() {
+			throw Error()
+		},
+		async redeem(ticket) {
+			if (ticket !== proof && ticket !== second) throw Error()
+			return {
+				kind: 'stills',
+				album: ticket === proof ? album : other,
+				count: 20,
+				until: clock.now + 60000,
+				next: 'hr1_' + '1'.repeat(64),
+			}
+		},
+		photo,
+	})
+	const get = (key: string | null, i: number) =>
+		service.request(request(key!, String(i)))
+	return { clock, service, get }
+}
+const second = 'hr1_' + '2'.repeat(64)
+test('a lease ends after 45 seconds whatever the authority sends', async () => {
+	const { clock, service, get } = shared(async () => null)
+	const [key] = await service.register(proof)
+	clock.now = 44999
+	expect((await get(key!, 0)).status).toBe(204)
+	clock.now = 45000
+	expect((await get(key!, 0)).status).toBe(403)
+})
+test('losing the pairing ends every album, losing a share ends only its own', async () => {
+	for (const [error, status] of [
+		[new MissingPairing(), 403],
+		[new MissingShare(), 204],
+	] as const) {
+		const { service, get } = shared(async (_, position) => {
+			if (position === 3) throw error
+			return null
+		})
+		const [a] = await service.register(proof)
+		const [b] = await service.register(second)
+		expect((await get(b!, 0)).status).toBe(204)
+		expect((await get(a!, 3)).status).toBe(403)
+		expect((await get(b!, 0)).status).toBe(status)
+	}
+})
+test('a shared read survives the expiry of its first caller', async () => {
+	const release: Array<() => void> = []
+	const { clock, service, get } = shared(async (_, position) => {
+		if (position < 4)
+			await new Promise<void>((resolve) => release.push(resolve))
+		return null
+	})
+	const [a] = await service.register(proof)
+	const first = [0, 1, 2, 3, 4].map((i) => get(a!, i))
+	clock.now = 30000
+	const [b] = await service.register(proof)
+	const joined = get(b!, 4)
+	clock.now = 45001
+	await new Promise((resolve) => setImmediate(resolve))
+	release.forEach((done) => done())
+	expect((await joined).status).toBe(204)
+	expect((await first[4]!).status).toBe(403)
+})
+test('fill bytes before JPEG markers are allowed', () => {
+	const body = [192, 0, 7, 8, 0, 1, 0, 1, 255, 218, 0, 2, 1, 255]
+	const plain = Uint8Array.from([255, 216, 255, ...body, 217])
+	const padded = Uint8Array.from([255, 216, 255, 255, ...body, 255, 217])
+	expect(clean(padded)).toEqual(clean(plain))
+})
+test('offline places are localities, never schools or developments', () => {
+	const place = captionPlace({
+		gps: { latitude: 43.158, longitude: -71.406 },
+		address: { state: 'New Hampshire' },
+	})
+	expect(place).not.toMatch(/school/i)
+	expect(place).toMatch(/New Hampshire$/)
 })

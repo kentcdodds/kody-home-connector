@@ -18,6 +18,8 @@ export function clean(input: Uint8Array) {
 	}
 	while (at < input.length) {
 		if (input[at] !== 255) fail()
+		// Any number of fill bytes may come before a marker.
+		while (input[at + 1] === 255) at++
 		const marker = input[at + 1]
 		if (marker === 217 && frame && scan) {
 			copy(at + 2)
