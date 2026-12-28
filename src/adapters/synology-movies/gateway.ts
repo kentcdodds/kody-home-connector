@@ -129,6 +129,9 @@ export function gateway({
 			if (pathname === '/open' && req.method === 'POST') {
 				const grant = tickets.get(id)
 				tickets.delete(id)
+				// A viewer can leave at any time. Expired access must not hold a slot.
+				for (const [key, open] of streams)
+					if (open.page.denied || now() >= open.page.until) streams.delete(key)
 				if (
 					!grant ||
 					now() >= grant.deadline ||

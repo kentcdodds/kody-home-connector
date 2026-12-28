@@ -255,3 +255,37 @@ test('cancelling a probe interrupts the outstanding request', async () => {
 	controller.abort()
 	await expect(probe).rejects.toThrow('cancelled')
 })
+
+test('abandoned streams stop counting once their access expires', async () => {
+	const f = fixture()
+	for (let i = 0; i < 256; i++)
+		expect((await f.call('open', await f.register())).status).toBe(204)
+	expect((await f.call('open', await f.register())).status).toBe(403)
+	f.advance(90000)
+	expect((await f.call('open', await f.register())).status).toBe(204)
+})
+
+test('a probe tries later clips when the first cannot prove playback', async () => {
+	const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
+	const streamed: string[] = []
+	const clip = (id: number) => ({
+		type: 'video',
+		id,
+		additional: { thumbnail: { unit_id: id, cache_key: 'c' + id, m: 'ready' } },
+	})
+	const transport: typeof fetch = async (url, options) => {
+		if (options?.method !== 'POST') {
+			streamed.push(new URL(String(url)).searchParams.get('id')!)
+			return new Response(null, { status: 404 })
+		}
+		const params = new URLSearchParams(String(options.body))
+		const clips = [clip(5), clip(6), clip(7)]
+		const at = Number(params.get('offset'))
+		const list = params.get('api')?.endsWith('Album')
+			? [{ name: 'A', item_count: 3, id: 1, passphrase: binding.share }]
+			: clips.slice(at, at + Number(params.get('limit')))
+		return Response.json({ success: true, data: { list } })
+	}
+	await expect(library(binding, transport).probe()).rejects.toThrow()
+	expect(streamed).toEqual(['5', '6', '7'])
+})

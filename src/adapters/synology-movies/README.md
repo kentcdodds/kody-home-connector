@@ -22,5 +22,5 @@ and one-use ticket over its authenticated client connection. Never log tool
 payloads, headers or upstream request targets. Playback uses POST /open and GET
 /range with bearer headers. While paused, send POST /renew with the playback
 bearer every 40 seconds and again before resuming. Require 204 to continue.
-Restart or rebinding clears outstanding leases. Use
-`synology_movies_disable` to close the listener and delete the local pairing.
+Restart or rebinding clears outstanding leases. Use `synology_movies_disable` to
+close the listener and delete the local pairing.

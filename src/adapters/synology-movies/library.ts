@@ -229,29 +229,31 @@ export function library(
 		await read(0, 0)
 		return { size, read }
 	}
-	// Bounded, read-only preflight. Probe a fast-start clip in Shared Space.
-	// Decode both streams locally, without returning names, selectors or bytes.
+	// Bounded, read-only preflight. Decode both streams of a Shared Space clip
+	// locally, without returning names, selectors or bytes. A silent or
+	// unsupported clip proves nothing, so try a few before giving up.
+	async function check(offset: number, fingerprint: string) {
+		const file = await resolve(teamAlbum, offset, fingerprint)
+		const chunks = []
+		for (let start = 0; start < Math.min(file.size, 4194304); start += 262144)
+			chunks.push(
+				await file.read(start, Math.min(file.size - 1, start + 262143)),
+			)
+		await decode(Buffer.concat(chunks), signal)
+	}
 	async function probe() {
+		let tries = 0
 		for (let offset = 0; offset < 500; offset += 100) {
 			const page = await browse(teamAlbum, offset, 100)
-			const index = page.findIndex(Boolean)
-			if (index >= 0) {
-				const file = await resolve(
-					teamAlbum,
-					offset + index,
-					page[index]!.fingerprint,
-				)
-				const chunks = []
-				for (
-					let start = 0;
-					start < Math.min(file.size, 4194304);
-					start += 262144
-				)
-					chunks.push(
-						await file.read(start, Math.min(file.size - 1, start + 262143)),
-					)
-				await decode(Buffer.concat(chunks), signal)
-				return { status: 206, exactRange: true, audio: true, video: true }
+			for (const [index, clip] of page.entries()) {
+				if (!clip) continue
+				try {
+					await check(offset + index, clip.fingerprint)
+					return { status: 206, exactRange: true, audio: true, video: true }
+				} catch (error) {
+					signal?.throwIfAborted()
+					if (++tries >= 8) throw error
+				}
 			}
 			if (page.length < 100) break
 		}
