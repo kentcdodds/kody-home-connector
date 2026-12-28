@@ -75,15 +75,15 @@ The only delete operations are album membership removal and album deletion.
 
 With operator permission, invoke the serialized connector MCP tool
 `synology_movies_album_probe` with `{"source":"team"}`. Only when every boolean
-is true and `failed` is `none`, invoke it with `{"source":"incoming"}`.
-Each call creates one temporary one-photo album, invites the paired share's
-owner as a private viewer, verifies membership, renames it and attempts cleanup.
-The second call uses the paired incoming album as its source. The only
-non-boolean field, `failed`, identifies the first failed step. Stop on failure.
-A lost reply or failed cleanup can leave a temporary album starting with “Album
-probe”. Inspect it in Photos before any further attempt. Never delete the
-original photo. The probe checks that the original handle still matches after
-removing the membership, adding it back and deleting the album.
+is true and `failed` is `none`, invoke it with `{"source":"incoming"}`. Each
+call creates one temporary one-photo album, invites the paired share's owner as
+a private viewer, verifies membership, renames it and attempts cleanup. The
+second call uses the paired incoming album as its source. The only non-boolean
+field, `failed`, identifies the first failed step. Stop on failure. A lost reply
+or failed cleanup can leave a temporary album starting with “Album probe”.
+Inspect it in Photos before any further attempt. Never delete the original
+photo. The probe checks that the original handle still matches after removing
+the membership, adding it back and deleting the album.
 
 Confirm on the installed DSM version that the paired session can create a normal
 album from each source, list its owner and creation time, enable private
