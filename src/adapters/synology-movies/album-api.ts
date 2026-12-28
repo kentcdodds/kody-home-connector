@@ -32,6 +32,10 @@ type Reply = {
 	passphrase?: string
 }
 
+/** Browse.Item version 7 reports a photo with a short clip as `motion_photo`. */
+export const isStill = (type: string) =>
+	['photo', 'live', 'motion_photo'].includes(type)
+
 export function dsmCode(reply: unknown) {
 	const code = (reply as { error?: { code?: unknown } } | null)?.error?.code
 	return Number.isSafeInteger(code) ? (code as number) : undefined
@@ -132,7 +136,6 @@ export function albumApi(
 				}),
 			),
 		// DSM reads an owned album by its number and an incoming one by its share.
-		// Version 7 gives Shared Space members of an owned album another type.
 		items: (
 			source: AlbumRow | undefined,
 			offset: number,

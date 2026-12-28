@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { opaque, type Binding } from './library.ts'
 import { captionPlace } from './caption-place.ts'
-import { type AlbumRow, type PhotoRow, albumApi } from './album-api.ts'
+import { type AlbumRow, type PhotoRow, albumApi, isStill } from './album-api.ts'
 
 const album = z.string().regex(/^[a-f0-9]{64}$/)
 const key = z.string().uuid()
@@ -61,7 +61,7 @@ export const handle = (row: Pick<AlbumRow, 'id' | 'passphrase'>) =>
 	opaque('home.album.v1', row.id, row.passphrase)
 function fingerprint(source: string, p: PhotoRow) {
 	const cache = p.additional?.thumbnail?.cache_key
-	if (!positive(p.id) || !['photo', 'live'].includes(p.type) || !cache) return
+	if (!positive(p.id) || !isStill(p.type) || !cache) return
 	return opaque('home.selection.v1.' + source, p.id, cache)
 }
 export async function manage(
