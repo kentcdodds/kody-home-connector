@@ -148,7 +148,7 @@ export function stills(
 		} catch (error) {
 			if (!(error instanceof MissingShare)) throw error
 			revoke(error instanceof MissingPairing ? undefined : lease.album)
-			return undefined
+			return 'removed' as const
 		}
 	}
 	return { register, get }

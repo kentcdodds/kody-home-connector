@@ -145,6 +145,8 @@ export function gateway({
 					req.headers.get('x-position') ?? '',
 					req.headers.get('x-video-still') === '1',
 				)
+				if (frame === 'removed')
+					return empty(req.headers.get('x-photo-removal') === '1' ? 410 : 403)
 				if (frame === undefined) return empty(403)
 				if (frame === null) return empty(204)
 				return new Response(Buffer.from(frame.bytes), {
