@@ -141,7 +141,8 @@ export async function albumProbe(
 			report.added = await change({ action: 'add', photos: [photo] })
 		} catch (error) {
 			failed = step
-			code = (error as { code?: number }).code ?? api.code()
+			// Timeouts and aborts have their own `code`, which isn't DSM's.
+			code = (error as { dsm?: number }).dsm ?? api.code()
 		}
 		try {
 			step = 'delete'

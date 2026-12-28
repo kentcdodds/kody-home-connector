@@ -411,7 +411,19 @@ test('the probe reports why DSM refused, even after later reads succeed', async 
 	const f = fixture()
 	expect(
 		await albumProbe(f.binding, f.api, 'team', undefined, async () => {
-			throw Object.assign(Error(), { code: 803 })
+			throw Object.assign(Error(), { dsm: 803 })
 		}),
 	).toMatchObject({ failed: 'picture', code: 803, deleted: true })
+	const slow = fixture()
+	const timedOut = await albumProbe(
+		slow.binding,
+		slow.api,
+		'team',
+		undefined,
+		async () => {
+			throw new DOMException('', 'TimeoutError')
+		},
+	)
+	expect(timedOut).toMatchObject({ failed: 'picture', deleted: true })
+	expect(timedOut).not.toHaveProperty('code')
 })

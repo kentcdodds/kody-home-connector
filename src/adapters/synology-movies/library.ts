@@ -240,12 +240,11 @@ export function library(
 			(thumb.xl !== 'ready' && thumb.m !== 'ready')
 		)
 			return null
-		const limit = AbortSignal.timeout(4500)
 		async function picture({ space, scope }: Scope) {
 			const response = await transport(endpoint, {
 				method: 'POST',
 				redirect: 'error',
-				signal: limit,
+				signal: AbortSignal.timeout(4500),
 				headers: {
 					Cookie,
 					'Content-Type': 'application/x-www-form-urlencoded',
@@ -269,12 +268,12 @@ export function library(
 			) {
 				// DSM answers 200 with a short JSON error. Keep only its number.
 				const short = Number(response.headers.get('content-length')) || Infinity
-				const code =
+				const dsm =
 					short < 1000 &&
 					/json/i.test(response.headers.get('content-type') ?? '')
 						? await response.json().then(dsmCode, () => undefined)
 						: void (await response.body?.cancel())
-				throw Object.assign(Error(), { code })
+				throw Object.assign(Error(), { dsm })
 			}
 			return response.body
 		}
