@@ -159,6 +159,7 @@ export async function manage(
 				row,
 				start,
 				Math.min(256, row ? row.item_count - start : 256),
+				!!row && mine.includes(row),
 			)
 		}
 		if (r.action === 'search') {
@@ -256,6 +257,7 @@ export async function manage(
 					saved,
 					at,
 					Math.min(256, saved.item_count - at),
+					true,
 				))
 					missing.delete(item.id)
 			return !missing.size

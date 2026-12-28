@@ -77,18 +77,19 @@ With operator permission, invoke the serialized connector MCP tool
 `synology_movies_album_probe` with `{"source":"team"}`. Only when every boolean
 is true and `failed` is `none`, invoke it with `{"source":"incoming"}`. Each
 call creates one temporary one-photo album, invites the paired share's owner as
-a private viewer, verifies membership, renames it and attempts cleanup. The
-second call uses the paired incoming album as its source. The only non-boolean
-field, `failed`, identifies the first failed step. Stop on failure. A lost reply
-or failed cleanup can leave a temporary album starting with “Album probe”.
-Inspect it in Photos before any further attempt. Never delete the original
-photo. The probe checks that the original handle still matches after removing
-the membership, adding it back and deleting the album.
+a private viewer, verifies membership, loads the picture, renames it and
+attempts cleanup. The second call uses the paired incoming album as its source.
+The non-boolean fields are `failed`, the first failed step, and an optional
+numeric DSM `code`. Stop on failure. A lost reply or failed cleanup can leave a
+temporary album starting with “Album probe”. Inspect it in Photos before any
+further attempt. Never delete the original photo. The probe checks that the
+original handle still matches after removing the membership, adding it back and
+deleting the album.
 
 Confirm on the installed DSM version that the paired session can create a normal
 album from each source, list its owner and creation time, enable private
-sharing, and read its own shared items by passphrase. Verify that enabling a new
-share starts private, that named viewer readback includes both DSM UID and
+sharing, and read its own shared items by album number. Verify that enabling a
+new share starts private, that named viewer readback includes both DSM UID and
 Photos database ID, and that shared albums support rename and membership edits.
 A share's owner name must resolve uniquely to a DSM user. If the name is absent,
 the operator may store the DSM UID as a decimal integer in a mode-0600 file

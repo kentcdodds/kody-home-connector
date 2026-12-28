@@ -71,8 +71,11 @@ function fixture() {
 									: [],
 					})
 				reads.push(value('offset'))
+				// DSM refuses to read an owned album by its own share.
+				if (row.passphrase && value('passphrase') === row.passphrase)
+					return Response.json({ success: false, error: { code: 120 } })
 				return ok({
-					list: (value('passphrase') === row.passphrase
+					list: (value('album_id') === row.id
 						? members.map(item)
 						: source
 					).slice(value('offset'), value('offset') + value('limit')),
@@ -271,7 +274,13 @@ for (const source of ['team', 'incoming'] as const) {
 			for (const lost of [false, true]) {
 				const f = fixture()
 				if (lost) f.lose()
-				const result = await albumProbe(f.binding, f.api, source)
+				const result = await albumProbe(
+					f.binding,
+					f.api,
+					source,
+					undefined,
+					async () => true,
+				)
 				expect(result.failed).toBe(lost ? 'rename' : 'none')
 				expect(result.originalPresent && result.deleted).toBe(true)
 				if (!lost)

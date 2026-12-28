@@ -354,3 +354,80 @@ test('a clip keeps playing when new photos move it in the album', async () => {
 	now += 15000
 	await expect(file.read(0, 0)).rejects.toThrow()
 })
+
+for (const space of ['SYNO.Foto', 'SYNO.FotoTeam'])
+	test(
+		'an owned album is read by number, with members from ' + space,
+		async () => {
+			const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
+			const share = randomUUID()
+			const album = opaque('home.album.v1', 9, share)
+			const stamp = opaque('home.video.v1.' + album, 2, 'sample')
+			const transport: typeof fetch = async (url, options) => {
+				const list = (items: unknown[]) =>
+					Response.json({ success: true, data: { list: items } })
+				if (options?.method === 'POST') {
+					const params = new URLSearchParams(String(options.body))
+					if (params.get('api')?.endsWith('Album'))
+						return list(
+							params.get('category') === '"normal"'
+								? [
+										{
+											name: 'Made',
+											type: 'normal',
+											shared: true,
+											item_count: 1,
+											id: 9,
+											passphrase: share,
+											additional: {
+												sharing_info: {
+													privacy_type: 'private',
+													permission: [{ type: 'user', db_id: 5 }],
+												},
+											},
+										},
+									]
+								: [
+										{
+											name: 'Example',
+											item_count: 1,
+											id: 1,
+											owner_user_id: 5,
+											passphrase: binding.share,
+										},
+									],
+						)
+					expect(params.get('album_id')).toBe('9')
+					expect(params.has('passphrase')).toBe(false)
+					return list([
+						{
+							type: 'video',
+							id: 2,
+							additional: {
+								thumbnail: { unit_id: 2, cache_key: 'sample', m: 'ready' },
+								video_convert: [{ quality: 'high' }],
+							},
+						},
+					])
+				}
+				const { searchParams } = new URL(String(url))
+				const api = searchParams.get('api')
+				expect(searchParams.has('passphrase')).toBe(false)
+				expect(searchParams.get('album_id')).toBe(
+					api === 'SYNO.Foto.Streaming' ? '9' : null,
+				)
+				if (api !== space + '.Streaming')
+					return Response.json({ success: false, error: { code: 120 } })
+				return new Response(Uint8Array.of(1), {
+					status: 206,
+					headers: {
+						'content-type': 'video/mp4',
+						'content-range': 'bytes 0-0/200',
+						'content-length': '1',
+					},
+				})
+			}
+			const file = await library(binding, transport).resolve(album, 0, stamp)
+			expect(file.size).toBe(200)
+		},
+	)

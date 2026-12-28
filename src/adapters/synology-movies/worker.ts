@@ -204,6 +204,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			albumApi(state.binding, job.signal),
 			source,
 			recipient,
+			library(state.binding, fetch, Date.now, job.signal).photo,
 		)
 	}
 	if (action === 'album' && state.authority && state.enabled) {

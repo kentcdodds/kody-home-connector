@@ -49,6 +49,8 @@ export function albumApi(
 	signal: AbortSignal,
 	transport = fetch,
 ) {
+	// DSM's numeric error code only, for the operator probe.
+	let code: number | undefined
 	async function call(
 		api: string,
 		method: string,
@@ -81,6 +83,9 @@ export function albumApi(
 		}
 		const reply = JSON.parse(Buffer.concat(chunks).toString())
 		const errors = reply.data?.error_list
+		code = Number.isSafeInteger(reply.error?.code)
+			? reply.error.code
+			: undefined
 		if (
 			reply.success !== true ||
 			(errors !== undefined && (!Array.isArray(errors) || errors.length)) ||
@@ -98,6 +103,7 @@ export function albumApi(
 		normal = '.Browse.NormalAlbum',
 		share = '.Sharing.Passphrase'
 	return {
+		code: () => code,
 		me: async () => (await call('.UserInfo', 'me', {})).id,
 		albums: (incoming: boolean) =>
 			everyAlbum((offset) =>
@@ -121,7 +127,13 @@ export function albumApi(
 					team_space_sharable_list: false,
 				}),
 			),
-		items: (source: AlbumRow | undefined, offset: number, limit: number) =>
+		// DSM reads an owned album by its number and an incoming one by its share.
+		items: (
+			source: AlbumRow | undefined,
+			offset: number,
+			limit: number,
+			owned = false,
+		) =>
 			list<PhotoRow>(
 				call(
 					source ? '.Browse.Item' : 'Team.Browse.Item',
@@ -131,7 +143,9 @@ export function albumApi(
 						limit,
 						additional: ['thumbnail', 'address', 'gps'],
 						...(source
-							? { passphrase: source.passphrase }
+							? owned
+								? { album_id: source.id }
+								: { passphrase: source.passphrase }
 							: { sort_by: 'takentime', sort_direction: 'desc' }),
 					},
 					source ? 7 : 1,

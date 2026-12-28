@@ -133,6 +133,7 @@ export function library(
 		)
 			throw new MissingPairing()
 		const team = album === teamAlbum
+		const own = new Map<Share, number>()
 		const recipient = eligible.find(
 			(a) => a.id === binding.album,
 		)?.owner_user_id
@@ -143,7 +144,7 @@ export function library(
 				(a) => opaque('home.album.v1', a.id, a.passphrase) === album,
 			)
 		) {
-			const own = await everyAlbum((at) =>
+			const rows = await everyAlbum((at) =>
 				list<Share>('SYNO.Foto.Browse.Album', '4', {
 					offset: String(at),
 					limit: '1000',
@@ -151,7 +152,7 @@ export function library(
 					additional: '["sharing_info"]',
 				}),
 			)
-			for (const row of own) {
+			for (const row of rows) {
 				const info = row.additional?.sharing_info
 				if (
 					row.type === 'normal' &&
@@ -162,15 +163,19 @@ export function library(
 						(p) => p.type === 'user' && p.db_id === recipient,
 					)
 				)
-					eligible.push(row)
+					own.set(row, row.id)
 			}
 		}
-		const share = eligible.find(
+		const share = [...eligible, ...own.keys()].find(
 			(s) => opaque('home.album.v1', s.id, s.passphrase) === album,
 		)
 		if (!team && !share) throw new MissingShare()
 		if (share && offset >= share.item_count) throw new PastEnd()
-		return { team, passphrase: share?.passphrase ?? '' }
+		return {
+			team,
+			passphrase: share?.passphrase ?? '',
+			own: share && own.get(share),
+		}
 	}
 	async function items(
 		album: string,
@@ -178,7 +183,7 @@ export function library(
 		limit: number,
 		still: boolean,
 	) {
-		const { team, passphrase } = await select(album, offset)
+		const { team, passphrase, own } = await select(album, offset)
 		const items = await list<Item>(
 			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
 			team ? '1' : '7',
@@ -192,10 +197,28 @@ export function library(
 					: '["thumbnail","video_meta","video_convert"]',
 				...(team
 					? { sort_by: '"takentime"', sort_direction: '"desc"' }
-					: { passphrase: JSON.stringify(passphrase) }),
+					: own
+						? { album_id: String(own) }
+						: { passphrase: JSON.stringify(passphrase) }),
 			},
 		)
-		return { items, team, passphrase }
+		return { items, team, passphrase, own }
+	}
+	type Scope = { space: string; scope: Record<string, string> }
+	// An owned album can hold photos from either space, and DSM doesn't say which.
+	function scopes(from: {
+		team: boolean
+		passphrase: string
+		own?: number
+	}): [Scope, Scope?] {
+		const shared = { space: 'SYNO.FotoTeam', scope: {} }
+		if (from.team) return [shared]
+		if (from.own)
+			return [
+				{ space: 'SYNO.Foto', scope: { album_id: String(from.own) } },
+				shared,
+			]
+		return [{ space: 'SYNO.Foto', scope: { passphrase: from.passphrase } }]
 	}
 	async function photo(album: string, offset: number) {
 		const found = await items(album, offset, 1, true).catch((error) => {
@@ -204,7 +227,7 @@ export function library(
 		})
 		const item = found?.items[0]
 		if (!found || !item) return null
-		const { team, passphrase } = found
+		const { team } = found
 		const thumb = item.additional?.thumbnail
 		if (
 			!['photo', 'live'].includes(item.type) ||
@@ -217,34 +240,46 @@ export function library(
 			(thumb.xl !== 'ready' && thumb.m !== 'ready')
 		)
 			return null
-		const response = await transport(endpoint, {
-			method: 'POST',
-			redirect: 'error',
-			signal: AbortSignal.timeout(4500),
-			headers: { Cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
-			body: new URLSearchParams({
-				api: team ? 'SYNO.FotoTeam.Thumbnail' : 'SYNO.Foto.Thumbnail',
-				method: 'get',
-				version: '2',
-				id: String(thumb.unit_id),
-				type: 'unit',
-				size: thumb.xl === 'ready' ? 'xl' : 'm',
-				cache_key: thumb.cache_key,
-				...(!team && { passphrase }),
-			}).toString(),
-		})
-		if (
-			response.status !== 200 ||
-			response.redirected ||
-			!response.body ||
-			!/^image\/jpeg(;|$)/i.test(response.headers.get('content-type') ?? '')
-		) {
-			await response.body?.cancel()
-			throw Error()
+		const limit = AbortSignal.timeout(4500)
+		async function picture({ space, scope }: Scope) {
+			const response = await transport(endpoint, {
+				method: 'POST',
+				redirect: 'error',
+				signal: limit,
+				headers: {
+					Cookie,
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams({
+					api: space + '.Thumbnail',
+					method: 'get',
+					version: '2',
+					id: String(thumb!.unit_id),
+					type: 'unit',
+					size: thumb!.xl === 'ready' ? 'xl' : 'm',
+					cache_key: thumb!.cache_key,
+					...scope,
+				}).toString(),
+			})
+			if (
+				response.status !== 200 ||
+				response.redirected ||
+				!response.body ||
+				!/^image\/jpeg(;|$)/i.test(response.headers.get('content-type') ?? '')
+			) {
+				await response.body?.cancel()
+				throw Error()
+			}
+			return response.body
 		}
+		const [first, second] = scopes(found)
+		const body = await picture(first).catch((error) => {
+			if (!second) throw error
+			return picture(second)
+		})
 		const chunks: Buffer[] = []
 		let length = 0
-		for await (const chunk of chunksOf(response.body)) {
+		for await (const chunk of chunksOf(body)) {
 			length += chunk.length
 			if (length > 6000000) throw Error()
 			chunks.push(Buffer.from(chunk))
@@ -276,6 +311,7 @@ export function library(
 			items: rows,
 			team,
 			passphrase,
+			own,
 		} = await items(album, offset, limit, false)
 		return rows.map((item) => {
 			const thumb = item?.additional?.thumbnail
@@ -297,6 +333,7 @@ export function library(
 				cache: thumb.cache_key,
 				team,
 				passphrase,
+				own,
 				fingerprint: opaque('home.video.v1.' + album, item.id, thumb.cache_key),
 				qualities: item.additional?.video_convert?.map((c) => c.quality) ?? [],
 			}
@@ -323,6 +360,7 @@ export function library(
 				unit.qualities.includes(q),
 			) ?? 'original'
 		let size = 0
+		let [from, other] = scopes(unit)
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
 				await lookup()
@@ -330,16 +368,14 @@ export function library(
 			}
 			const target = new URL(endpoint)
 			target.search = new URLSearchParams({
-				api: unit.team ? 'SYNO.FotoTeam.Streaming' : 'SYNO.Foto.Streaming',
+				api: from.space + '.Streaming',
 				version: '2',
 				method: 'streaming',
 				id: String(unit.unit),
 				quality,
 				cache_key: unit.cache,
-				...(!unit.team && {
-					passphrase: unit.passphrase,
-					_sharing_id: unit.passphrase,
-				}),
+				...from.scope,
+				...(from.scope.passphrase && { _sharing_id: from.scope.passphrase }),
 			}).toString()
 			const r = await transport(target, {
 				method: 'GET',
@@ -384,7 +420,11 @@ export function library(
 			if (pos !== data.length) throw Error('Short read')
 			return data
 		}
-		await read(0, 0)
+		await read(0, 0).catch(async (error) => {
+			if (!other) throw error
+			from = other
+			await read(0, 0)
+		})
 		return { size, read }
 	}
 	// Bounded, read-only preflight. Decode both streams of a Shared Space clip
