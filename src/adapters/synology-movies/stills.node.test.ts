@@ -102,6 +102,8 @@ test('share selection, XL cleanup, wall clock, coarse place and no video bytes',
 			const fields = Object.fromEntries(new URLSearchParams(String(init?.body)))
 			const rows = (list: unknown[]) =>
 				Response.json({ success: true, data: { list } })
+			if (fields.api === 'SYNO.Foto.UserInfo')
+				return Response.json({ success: true, data: { id: 20 } })
 			if (fields.api === 'SYNO.Foto.Browse.Album')
 				return rows(
 					shared

@@ -137,6 +137,7 @@ export async function albumProbe(
 			step = 'picture'
 			report.picture = !!(await view?.(album, 0))
 			if (!report.picture) throw Error()
+			detail = await describe(created, album).catch(() => undefined)
 			const change = async (data: object) => {
 				const value = await request({
 					...data,

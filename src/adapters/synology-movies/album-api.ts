@@ -132,6 +132,7 @@ export function albumApi(
 				}),
 			),
 		// DSM reads an owned album by its number and an incoming one by its share.
+		// Version 7 gives Shared Space members of an owned album another type.
 		items: (
 			source: AlbumRow | undefined,
 			offset: number,
@@ -152,7 +153,7 @@ export function albumApi(
 								: { passphrase: source.passphrase }
 							: { sort_by: 'takentime', sort_direction: 'desc' }),
 					},
-					source ? 7 : 1,
+					source && !owned ? 7 : 1,
 				),
 				limit,
 			),
@@ -179,6 +180,7 @@ export function albumApi(
 					{ album_id: id, additional: ['thumbnail', 'address', 'gps'] },
 				],
 				['share7', 7, { passphrase, ...thumbnail }],
+				['share1', 1, { passphrase, ...thumbnail }],
 			] as const) {
 				code = undefined
 				const rows = await list<PhotoRow>(
@@ -192,7 +194,8 @@ export function albumApi(
 				out[name] = rows
 					? {
 							rows: rows.length,
-							kind: ['photo', 'live', 'video'].includes(rows[0]?.type ?? '')
+							// DSM's own word for the type, such as "photo".
+							kind: /^[a-z_]{1,20}$/.test(rows[0]?.type ?? '')
 								? rows[0]!.type
 								: typeof rows[0]?.type,
 							id: typeof rows[0]?.id,

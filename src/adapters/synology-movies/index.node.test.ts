@@ -163,6 +163,8 @@ for (const team of [true, false])
 				Response.json({ success: true, data: { list: items } })
 			if (options?.method === 'POST') {
 				const params = new URLSearchParams(String(options.body))
+				if (params.get('method') === 'me')
+					return Response.json({ success: true, data: { id: 6 } })
 				if (params.get('api')?.endsWith('Album')) {
 					expect(params.get('category')).toBe('"normal_share_with_me"')
 					return list(
@@ -368,26 +370,29 @@ for (const space of ['SYNO.Foto', 'SYNO.FotoTeam'])
 					Response.json({ success: true, data: { list: items } })
 				if (options?.method === 'POST') {
 					const params = new URLSearchParams(String(options.body))
+					if (params.get('method') === 'me')
+						return Response.json({ success: true, data: { id: 6 } })
+					const made = {
+						name: 'Made',
+						type: 'normal',
+						shared: true,
+						item_count: 1,
+						id: 9,
+						owner_user_id: 6,
+						passphrase: share,
+						additional: {
+							sharing_info: {
+								privacy_type: 'private',
+								permission: [{ type: 'user', db_id: 5 }],
+							},
+						},
+					}
 					if (params.get('api')?.endsWith('Album'))
 						return list(
 							params.get('category') === '"normal"'
-								? [
-										{
-											name: 'Made',
-											type: 'normal',
-											shared: true,
-											item_count: 1,
-											id: 9,
-											passphrase: share,
-											additional: {
-												sharing_info: {
-													privacy_type: 'private',
-													permission: [{ type: 'user', db_id: 5 }],
-												},
-											},
-										},
-									]
+								? [made]
 								: [
+										made,
 										{
 											name: 'Example',
 											item_count: 1,
@@ -398,6 +403,7 @@ for (const space of ['SYNO.Foto', 'SYNO.FotoTeam'])
 									],
 						)
 					expect(params.get('album_id')).toBe('9')
+					expect(params.get('version')).toBe('1')
 					expect(params.has('passphrase')).toBe(false)
 					return list([
 						{

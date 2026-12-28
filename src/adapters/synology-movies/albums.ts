@@ -126,7 +126,8 @@ export async function manage(
 		}
 		const mine = await owned()
 		const visible = [
-			...incoming,
+			// DSM also lists albums we share out as incoming. Count them once.
+			...incoming.filter((a) => a.owner_user_id !== me),
 			...mine.filter((a) => a.shared === true && privateViewer(a)),
 		].filter(
 			(a) =>
