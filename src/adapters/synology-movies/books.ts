@@ -1,14 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { constants, watch, type FSWatcher } from 'node:fs'
-import {
-	open,
-	readdir,
-	readFile,
-	rename,
-	writeFile,
-	mkdir,
-	rm,
-} from 'node:fs/promises'
+import { constants, renameSync, watch, type FSWatcher } from 'node:fs'
+import { open, readdir, readFile, writeFile, mkdir, rm } from 'node:fs/promises'
 import { join, parse } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -74,8 +66,9 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			tmp = dest + '.' + randomBytes(8).toString('hex')
 		try {
 			await writeFile(tmp, data, { mode: 0o600, flag: 'wx' })
+			// Synchronous, so a closed shelf can never overwrite its successor.
 			if (closed) throw Error()
-			await rename(tmp, dest)
+			renameSync(tmp, dest)
 		} finally {
 			await rm(tmp, { force: true })
 		}
@@ -124,6 +117,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		}
 		if (chapters[0]?.start !== 0) chapters.unshift({ title: '', start: 0 })
 		let cover = false
+		await rm(join(dir, id + '.thumb'), { force: true })
 		const art = data.streams.find(
 			(s: { disposition?: { attached_pic: number } }) =>
 				s.disposition?.attached_pic === 1,
@@ -234,9 +228,9 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 					await rm(join(dir, id + '.thumb'), { force: true })
 				}
 			if (dirty) await save('index', [...entries.values()])
+			scanned = Date.now()
 		} finally {
 			scanning = false
-			scanned = Date.now()
 			if (again) {
 				again = false
 				schedule()
@@ -279,7 +273,8 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 	function view(e: Entry, full = false) {
 		const { file: _file, chapters, ...summary } = e
 		const at = place(e)?.at
-		const chapter = at ? chapters.findLastIndex((ch) => ch.start <= at) : -1
+		const chapter =
+			at !== undefined ? chapters.findLastIndex((ch) => ch.start <= at) : -1
 		const resumeChapter =
 			chapter < 0
 				? undefined
