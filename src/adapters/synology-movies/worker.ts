@@ -17,10 +17,12 @@ import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
 import { gateway } from './gateway.ts'
 import { library, opaque, type Binding } from './library.ts'
-import { defaultInterface, listen } from './tls.ts'
+import { bookshelf } from './books.ts'
+import { defaultInterface, listen, identity } from './tls.ts'
 
 const { path, sharedSecret } = workerData
 const results = resultStore(path, sharedSecret)
+let shelf: ReturnType<typeof bookshelf> | undefined
 let lastLookup: LookupTimes | undefined
 function indexStatus() {
 	const status = results.status()
@@ -41,6 +43,7 @@ function priority<T extends unknown[], R>(read: (...args: T) => Promise<R>) {
 }
 type State = {
 	key: string
+	tls?: Awaited<ReturnType<typeof identity>>
 	journal?: Journal
 	binding?: Binding
 	authority?: string
@@ -80,6 +83,8 @@ async function save(next: State, job: Job) {
 async function stop() {
 	lastLookup = undefined
 	await results.stop()
+	shelf?.close()
+	shelf = undefined
 	service = undefined
 	const old = listener
 	listener = undefined
@@ -129,7 +134,39 @@ async function start(job?: Job, enable = false) {
 	check(job)
 	await stop()
 	check(job)
-	listener = await listen(host, next, 9443, job?.signal)
+	if (!state.tls)
+		await save(
+			{ ...state, tls: await identity(host, job?.signal) },
+			job ?? {
+				signal: new AbortController().signal,
+				deadline: Date.now() + 10000,
+			},
+		)
+	listener = await listen(
+		host,
+		next,
+		9443,
+		job?.signal,
+		state.tls,
+		async (req) =>
+			shelf ? shelf.request(req) : new Response(null, { status: 503 }),
+	)
+	if (workerData.booksRoot) {
+		const current = listener
+		const library = bookshelf(
+			workerData.booksRoot,
+			path + '.books',
+			sharedSecret,
+			workerData.ffmpeg,
+		)
+		void library.start().then(
+			() => {
+				if (listener === current) shelf = library
+				else library.close()
+			},
+			() => library.close(),
+		)
+	}
 	try {
 		check(job)
 		if (enable && job) await save({ ...state, enabled: true }, job)
@@ -159,6 +196,7 @@ async function command(
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
+		await rm(path + '.books', { force: true, recursive: true })
 		await results.clear()
 		// The recipient belongs to this pairing and must not outlive it.
 		await rm(path + '.recipient', { force: true })
@@ -283,6 +321,13 @@ async function command(
 		if (response.status !== 200) throw Error()
 		const grant = await response.json()
 		check(job)
+		if (grant?.kind === 'books') {
+			if (!shelf || !listener) throw Error()
+			const result = await shelf.grant(grant)
+			if ('key' in result)
+				return { ticket: [host, listener.pin, result.key].join(',') }
+			return result
+		}
 		if (!results.status()) await beginIndex(state.binding)
 		const lookup = grant?.request?.action === 'lookup'
 		const times = lookup
