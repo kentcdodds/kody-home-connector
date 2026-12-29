@@ -72,8 +72,25 @@ const item = z.object({
 				})
 				.nullish()
 				.catch(undefined),
-			person: z.array(row).nullish(),
-			tag: z.array(row).nullish(),
+			person: z
+				.array(
+					z.union([
+						id.transform((id) => ({ id, name: '' })),
+						z
+							.object({
+								id: id.optional(),
+								person_id: id.optional(),
+								name: z.string().nullish(),
+							})
+							.transform((p) => ({
+								id: p.person_id ?? p.id,
+								name: p.name ?? '',
+							})),
+					]),
+				)
+				.nullish()
+				.catch(undefined),
+			tag: z.array(row).nullish().catch(undefined),
 		})
 		.nullish(),
 })
@@ -89,6 +106,8 @@ type Status = {
 	count?: number
 	matching?: number
 	usable?: number
+	inRange?: number
+	samePerson?: number
 	code?: number
 }
 export function finder(
@@ -225,29 +244,90 @@ export function finder(
 				return
 			}
 		}
+		let second: number | undefined, personName: string | undefined
 		const ids = new Map<Facet, number>()
 		for (const key of Object.keys(filters) as Facet[]) {
 			const rows = await sample(key, key)
 			const parsed = rows?.map((v) => row.safeParse(v).data ?? {})
 			if (parsed) facets[key]!.usable = parsed.flatMap(choice).length
 			const first = parsed?.map((v) => v.id).find(Boolean)
+			if (key === 'places')
+				second = parsed?.find((r) => r.id && r.id !== first)?.id
+			if (key === 'people') personName = parsed?.flatMap(choice)[0]?.name
 			if (first) ids.set(key, first)
 		}
 		const sort = { sort_by: 'takentime', sort_direction: 'desc' }
 		const baseline = await sample('items', 'items', sort)
 		await sample('keyword', 'keyword', { keyword: 'photo' })
+		if (personName)
+			await sample('personKeyword', 'keyword', { keyword: personName })
+		let firstPlace: unknown[] | undefined, firstPerson: unknown[] | undefined
 		for (const [key, value] of ids) {
 			const name = key + 'Filter'
 			const rows = await sample(name, 'items', {
 				...sort,
 				[filters[key]]: value,
 			})
+			if (key === 'places') firstPlace = rows
+			if (key === 'people') firstPerson = rows
 			if (rows && baseline)
 				facets[name]!.matching = rows.filter((v, i) => {
 					const n = item.safeParse(v).data?.id
 					return n && n === item.safeParse(baseline[i]).data?.id
 				}).length
 		}
+		const person_id = ids.get('people'),
+			geocoding_id = ids.get('places')
+		async function compare(
+			name: string,
+			fields: Record<string, unknown>,
+			against: unknown[] | undefined,
+		) {
+			const rows = await sample(name, 'items', { ...sort, ...fields })
+			if (rows && against)
+				facets[name]!.matching = rows.filter((r, i) => {
+					const n = row.safeParse(r).data?.id
+					return n && n === row.safeParse(against[i]).data?.id
+				}).length
+			if (name === 'personPlace' && rows && firstPerson)
+				facets[name]!.samePerson = rows.filter((r, i) => {
+					const n = row.safeParse(r).data?.id
+					return n && n === row.safeParse(firstPerson?.[i]).data?.id
+				}).length
+			return rows
+		}
+		if (second)
+			await compare('secondPlace', { geocoding_id: second }, firstPlace)
+		if (person_id && geocoding_id)
+			await compare('personPlace', { person_id, geocoding_id }, firstPlace)
+		if (person_id) {
+			const end_time = Math.floor(Date.now() / 1000) - 31536000
+			const timed = await compare(
+				'personTime',
+				{ person_id, start_time: end_time - 31536000, end_time },
+				firstPerson,
+			)
+			if (timed)
+				facets.personTime!.inRange = timed.filter((v) => {
+					const time = item.safeParse(v).data?.time
+					return time && time >= end_time - 31536000 && time <= end_time
+				}).length
+			const v = version('items')
+			if (v && !signal.aborted) {
+				reset()
+				try {
+					const { count } = z
+						.object({ count: z.number().int().nonnegative() })
+						.parse(await call(apis.items, 'count', { person_id }, v))
+					facets.personCount = { available: true, version: v, count }
+				} catch {
+					facets.personCount = { available: false, version: v, code: code() }
+				}
+			}
+		}
+		await sample('combinedMetadata', 'items', {
+			additional: ['address', 'person', 'tag'],
+		})
 		for (const field of ['address', 'person', 'tag']) {
 			for (const key of ['items', 'share'] as const) {
 				const name = key === 'items' ? field : 'share_' + field
@@ -255,6 +335,12 @@ export function finder(
 					...(key === 'share' ? { passphrase } : {}),
 					additional: [field],
 				})
+				if (rows && (field === 'person' || field === 'tag'))
+					facets[name]!.usable = rows.filter((v) =>
+						item
+							.safeParse(v)
+							.data?.additional?.[field]?.some((p) => p.id && p.name),
+					).length
 				if (rows)
 					facets[name]!.count = rows.filter((v) => {
 						const value = (v as { additional?: Record<string, unknown> } | null)
@@ -265,5 +351,103 @@ export function finder(
 		}
 		return { facets }
 	}
-	return { read, probe }
+	async function index() {
+		const version = await discover()
+		return {
+			async count() {
+				const result = await call(
+					apis.items,
+					'count',
+					{},
+					version('items') ?? 1,
+				)
+				return z
+					.object({ count: z.number().int().min(0).max(1000000) })
+					.parse(result).count
+			},
+			async directory(key: Facet, fresh: () => void) {
+				const v = version(key)
+				if (!v) return []
+				const result = []
+				for (let offset = 0; offset < 10000; offset += 1000) {
+					fresh()
+					const rows = await page(key, v, offset, 1000, {})
+					result.push(
+						...rows.flatMap((v) => choice(row.safeParse(v).data ?? {})),
+					)
+					if (rows.length < 1000) break
+				}
+				return result
+			},
+			async rows(
+				source: AlbumRow | undefined,
+				owned: boolean,
+				offset: number,
+				limit: number,
+			) {
+				const key = source ? 'share' : 'items'
+				const v = version(key)
+				if (!v) throw Error()
+				const scope = source
+					? owned
+						? { album_id: source.id }
+						: { passphrase: source.passphrase }
+					: { sort_by: 'takentime', sort_direction: 'desc' }
+				const rows = await page(key, v, offset, limit, {
+					...scope,
+					additional: ['person', 'address', 'tag'],
+				})
+				return rows.map((r) => {
+					const { id, type, time, additional: a } = item.parse(r)
+					const address = a?.address
+					return {
+						id,
+						type,
+						time: time ?? 0,
+						people:
+							a?.person?.flatMap((p) =>
+								p.id
+									? [
+											{
+												id: p.id,
+												name: p.name,
+												count: undefined as number | undefined,
+											},
+										]
+									: [],
+							) ?? [],
+						tags: a?.tag?.flatMap(choice) ?? [],
+						place: address
+							? captionPlace({
+									address: Object.fromEntries(
+										Object.entries(address).filter(([, v]) => v),
+									),
+								})
+							: null,
+					}
+				})
+			},
+			async matches(
+				query: { text: string } | { facet: Facet; id: number },
+				fresh: () => void,
+			) {
+				const key = 'text' in query ? 'keyword' : 'items'
+				const v = version(key)
+				if (!v) throw Error()
+				const fields =
+					'text' in query
+						? { keyword: query.text }
+						: { [filters[query.facet]]: query.id }
+				const ids = new Set<number>()
+				for (let offset = 0; offset < 100000; offset += 1000) {
+					fresh()
+					const rows = await page(key, v, offset, 1000, fields)
+					for (const r of rows) ids.add(id.parse(row.parse(r).id))
+					if (rows.length < 1000) return ids
+				}
+				throw Error()
+			},
+		}
+	}
+	return { read, probe, index }
 }

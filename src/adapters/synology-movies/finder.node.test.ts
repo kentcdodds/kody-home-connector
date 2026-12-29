@@ -104,6 +104,10 @@ test('probe isolates missing, denied and disconnected facets and emits only samp
 	expect(JSON.parse(JSON.stringify(result))).toEqual({
 		facets: {
 			people: { ...yes, usable: 1 },
+			personKeyword: yes,
+			personTime: { ...yes, matching: 1, inRange: 0 },
+			personCount: { available: false, version: 9 },
+			combinedMetadata: yes,
 			places: { available: false, version: 9, code: 105 },
 			tags: { available: false, version: 9 },
 			concepts: { available: false },
@@ -111,22 +115,23 @@ test('probe isolates missing, denied and disconnected facets and emits only samp
 			keyword: yes,
 			peopleFilter: { ...yes, matching: 1 },
 			address: yes,
-			person: yes,
-			tag: { ...yes, count: 0 },
+			person: { ...yes, usable: 1 },
+			tag: { ...yes, count: 0, usable: 0 },
 			share_address: yes,
-			share_person: yes,
-			share_tag: { ...yes, count: 0 },
+			share_person: { ...yes, usable: 1 },
+			share_tag: { ...yes, count: 0, usable: 0 },
 		},
 	})
 	expect(
 		calls
 			.slice(1)
+			.filter((f) => f.get('method') !== 'count')
 			.every((f) => f.get('version') === '9' && f.get('limit') === '16'),
 	).toBe(true)
 	expect(
 		calls
 			.map((f) => f.get('method'))
-			.every((m) => ['query', 'list', 'list_item'].includes(m!)),
+			.every((m) => ['query', 'list', 'list_item', 'count'].includes(m!)),
 	).toBe(true)
 })
 test('single-action grants expose only selected fields and cannot search outside a share', async () => {

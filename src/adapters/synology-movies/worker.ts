@@ -1,3 +1,4 @@
+import { resultStore } from './results.ts'
 import { albumProbe } from './album-probe.ts'
 import { manage, type Journal } from './albums.ts'
 import { albumApi } from './album-api.ts'
@@ -19,6 +20,7 @@ import { library, type Binding } from './library.ts'
 import { defaultInterface, listen } from './tls.ts'
 
 const { path, sharedSecret } = workerData
+const results = resultStore(path, sharedSecret)
 type State = {
 	key: string
 	journal?: Journal
@@ -78,7 +80,13 @@ async function start(job?: Job, enable = false) {
 	if (!address || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address))
 		throw Error()
 	host = address
-	const { resolve, photo } = library(binding)
+	const { resolve, photo } = library(
+		binding,
+		fetch,
+		Date.now,
+		undefined,
+		results.get,
+	)
 	const next = gateway({
 		resolve,
 		photo,
@@ -125,6 +133,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
+		await results.clear()
 		// The recipient belongs to this pairing and must not outlive it.
 		await rm(path + '.recipient', { force: true })
 		state = undefined
@@ -186,7 +195,10 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 				state.authority !== authority.href)
 		)
 			throw Error()
-		if (!state.binding) await rm(path + '.recipient', { force: true })
+		if (!state.binding) {
+			await results.clear()
+			await rm(path + '.recipient', { force: true })
+		}
 		await save({ ...state, binding, authority: authority.href }, job)
 		if (state.enabled) await start(job)
 		return { bound: true }
@@ -251,6 +263,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			journal,
 			async (next) => save({ ...state!, journal: structuredClone(next) }, job),
 			recipient,
+			results,
 		)
 	}
 	if (action === 'probe' || action === 'enable') {

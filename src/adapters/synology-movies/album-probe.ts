@@ -110,7 +110,12 @@ export async function albumProbe(
 				)
 			if (!report.listed) throw Error()
 			step = 'sharing'
-			if (!('album' in result) || !result.album || result.state !== 'confirmed')
+			if (
+				!('state' in result) ||
+				!('album' in result) ||
+				!result.album ||
+				result.state !== 'confirmed'
+			)
 				throw Error()
 			report.privateViewer = true
 			const album = result.album

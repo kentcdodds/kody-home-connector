@@ -121,3 +121,19 @@ address, person or tag). Other albums accept only scoped item reads. Results
 contain availability and, when available, up to 256 choices or items and a next
 offset (zero at the end). Keep IDs and labels inside the trusted service. Never
 log grants, results or search text.
+
+Additional probe fields compare the second location against the first
+(`secondPlace.matching`), the combined person and location against each single
+filter (`personPlace.samePerson` and `matching`), and a dated person query
+against the unrestricted person results (`personTime.matching` and `inRange`).
+`personCount.count` is the DSM count, not a sample. `personKeyword` uses a
+directory label internally. No labels or query text leave the worker.
+
+The album authority can grant one `lookup` operation. Start and suggestions use
+a local index. Open stores a random result handle and a newest-first snapshot of
+item identities. Resolve returns a bounded window of source positions and opaque
+identity checks for the trusted reader. The original pairing and source must
+still be present. Keep the encrypted sibling `.find` directory private and out
+of backups. Disable removes it. The newest 256 results survive restarts. While a
+cold scan is running, start may return `pending: true`. A subsequent request
+joins the scan.

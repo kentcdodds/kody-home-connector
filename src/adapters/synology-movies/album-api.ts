@@ -11,6 +11,8 @@ export type AlbumRow = {
 	shared: boolean
 	passphrase: string
 	create_time: number
+	update_time?: number
+	modify_time?: number
 	additional?: {
 		sharing_info?: {
 			owner?: { name: string }
