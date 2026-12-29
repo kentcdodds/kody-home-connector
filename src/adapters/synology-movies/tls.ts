@@ -59,11 +59,13 @@ export async function listen(
 	serve: ReturnType<typeof gateway>,
 	port = 9443,
 	signal?: AbortSignal,
+	saved?: Awaited<ReturnType<typeof identity>>,
+	books?: (req: Request) => Promise<Response>,
 ) {
-	const { key, cert, pin } = await identity(host, signal)
+	const { key, cert, pin } = saved ?? (await identity(host, signal))
 	signal?.throwIfAborted()
 	// Separate limits, so photo preloading cannot refuse a playing movie.
-	const active = { photo: 0, movie: 0 }
+	const active = { photo: 0, movie: 0, book: 0 }
 	const server = createServer(
 		{
 			key,
@@ -75,10 +77,11 @@ export async function listen(
 			maxHeaderSize: 2048,
 		},
 		async (req, res) => {
-			const kind = req.url === '/photo' ? 'photo' : 'movie'
+			const book = books && req.url?.startsWith('/books')
+			const kind = book ? 'book' : req.url === '/photo' ? 'photo' : 'movie'
 			if (
 				active[kind] >= 12 ||
-				(req.url === '/photo' &&
+				((book || req.url === '/photo') &&
 					host !== '127.0.0.1' &&
 					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
 						req.socket.remoteAddress ?? '',
@@ -86,6 +89,9 @@ export async function listen(
 				req.headers['transfer-encoding'] ||
 				(req.headers['content-length'] ?? '0') !== '0' ||
 				!(
+					(book &&
+						(req.method === 'GET' ||
+							(req.method === 'POST' && req.url === '/books/place'))) ||
 					((req.url === '/open' || req.url === '/renew') &&
 						req.method === 'POST') ||
 					((req.url === '/range' || req.url === '/photo') &&
@@ -97,7 +103,7 @@ export async function listen(
 			}
 			active[kind]++
 			try {
-				const response = await serve.request(
+				const response = await (book ? books! : serve.request)(
 					new Request('https://localhost' + req.url, {
 						method: req.method,
 						headers: req.headers as Record<string, string>,

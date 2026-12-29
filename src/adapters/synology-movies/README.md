@@ -2,9 +2,9 @@
 
 Off by default. Requires host networking on the NAS, a persistent connector data
 directory, its encryption key and DSM on loopback HTTP port 5000. The worker
-uses the private IPv4 address of the Linux default interface and a fresh
-self-signed HTTPS identity on port 9443. Keep this port LAN-only. No media
-routes are added to the MCP server.
+uses the private IPv4 address of the Linux default interface and an encrypted,
+persistent self-signed HTTPS identity on port 9443. Keep this port LAN-only. No
+media routes are added to the MCP server.
 
 A trusted reader calls `synology_movies_prepare`, wraps its read-only Photos
 binding and HTTPS grant authority to the returned public key, and calls
@@ -26,6 +26,31 @@ KiB. While paused, send POST /renew with the playback bearer every 40 seconds
 and again before resuming. Require 204 to continue. Restart or rebinding clears
 outstanding leases. Use `synology_movies_disable` to close the listener and
 delete the local pairing.
+
+## Local audiobook access
+
+The same private listener indexes regular, non-hidden M4B and MP3 files directly
+under the configured audiobook library. It probes one file at a time with
+ffprobe and uses ffmpeg only to resize embedded jackets. Originals stay
+read-only. The encrypted index checkpoints every 16 changes and watches the
+directory. Mounts without file notifications rescan on catalog access. Keep the
+adjacent encrypted book directory and listener identity on persistent storage.
+Disable removes the binding, book grants, index and listening positions.
+
+The configured authority redeems a one-use album action with kind `books`. It
+supplies the live set of opaque device identities and either the device to
+authorize or a catalog query. Only a live device can receive a LAN bearer. Every
+exchange reconciles the set, including an explicit removal exchange. If
+disconnected at removal, access lasts until reconciliation. The bearer survives
+restarts and grants the entire local book collection and shared positions, never
+photo or video access. Restrict gateway access to trusted private networks.
+Never forward the listener, log grant bodies or expose its port through a
+reverse proxy.
+
+GET /books returns summaries. Send the opaque ID in X-Book for /books/item,
+/books/cover and /books/audio. Supply a single explicit byte range of at most 1
+MiB for audio. POST /books/place stores X-Position in milliseconds. The last
+accepted position wins per file. Paths and device credentials stay out of URLs.
 
 ## Still photo leases
 

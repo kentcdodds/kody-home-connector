@@ -12,7 +12,11 @@ export function movies(config: HomeConnectorConfig) {
 	const pending = new Map<number, (value?: Record<string, unknown>) => void>()
 	function start() {
 		const child = new Worker(new URL('./worker.ts', import.meta.url), {
-			workerData: { path, sharedSecret: config.sharedSecret },
+			workerData: {
+				path,
+				booksRoot: config.audiobookLibraryPath,
+				sharedSecret: config.sharedSecret,
+			},
 			execArgv: [],
 			env: { PATH: process.env.PATH },
 			stdout: true,
