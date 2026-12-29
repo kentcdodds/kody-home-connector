@@ -1,3 +1,4 @@
+import { finder } from './finder.ts'
 import type { Binding } from './library.ts'
 import type { Geography } from './place.ts'
 
@@ -66,20 +67,24 @@ export function albumApi(
 		fields: Record<string, unknown>,
 		version = 1,
 	): Promise<Reply> {
+		const info = api === 'SYNO.API.Info'
 		const body = new URLSearchParams({
-			api: 'SYNO.Foto' + api,
+			api: info ? api : 'SYNO.Foto' + api,
 			method,
 			version: String(version),
 		})
 		for (const [key, value] of Object.entries(fields))
-			body.set(key, JSON.stringify(value))
-		const res = await transport('http://127.0.0.1:5000/webapi/entry.cgi', {
-			method: 'POST',
-			redirect: 'error',
-			signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]),
-			headers: { Cookie: 'id=' + binding.sid },
-			body,
-		})
+			body.set(key, info ? String(value) : JSON.stringify(value))
+		const res = await transport(
+			'http://127.0.0.1:5000/webapi/' + (info ? 'query.cgi' : 'entry.cgi'),
+			{
+				method: 'POST',
+				redirect: 'error',
+				signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]),
+				headers: { Cookie: 'id=' + binding.sid },
+				body,
+			},
+		)
 		if (res.status !== 200 || res.redirected || !res.body) throw Error()
 		let size = 0
 		const chunks: Buffer[] = []
@@ -87,7 +92,10 @@ export function albumApi(
 		for (;;) {
 			const { done, value: bytes } = await reader.read()
 			if (done) break
-			if ((size += bytes.length) > 4000000) throw Error()
+			if ((size += bytes.length) > 4000000) {
+				await reader.cancel()
+				throw Error()
+			}
 			chunks.push(Buffer.from(bytes))
 		}
 		const reply = JSON.parse(Buffer.concat(chunks).toString())
@@ -112,6 +120,13 @@ export function albumApi(
 		share = '.Sharing.Passphrase'
 	return {
 		code: () => code,
+		finder: finder(
+			call,
+			() => {
+				code = undefined
+			},
+			() => code,
+		),
 		me: async () => (await call('.UserInfo', 'me', {})).id,
 		albums: (incoming: boolean) =>
 			everyAlbum((offset) =>

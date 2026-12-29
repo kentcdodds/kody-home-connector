@@ -1,3 +1,4 @@
+import { findRequest } from './finder.ts'
 import { z } from 'zod'
 import { opaque, type Binding } from './library.ts'
 import { captionPlace } from './caption-place.ts'
@@ -17,6 +18,7 @@ const photos = z
 	.max(256)
 const date = z.iso.date().optional()
 const request = z.discriminatedUnion('action', [
+	findRequest,
 	z.strictObject({ action: z.literal('catalog') }),
 	z.strictObject({
 		action: z.literal('search'),
@@ -152,6 +154,11 @@ export async function manage(
 				throw Error()
 			}
 			return matches[0]!
+		}
+		if (r.action === 'find') {
+			const row = source(r.album)
+			fresh()
+			return api.finder.read(r, row, !!row && mine.includes(row), fresh)
 		}
 		async function page(id: string, start: number) {
 			const row = source(id)

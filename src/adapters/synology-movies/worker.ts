@@ -192,6 +192,26 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
+	if (action === 'find_probe') {
+		const api = albumApi(state.binding, job.signal)
+		const { album, share } = state.binding
+		const matches = (await api.albums(true)).filter(
+			(a) => a.id === album || a.passphrase === share,
+		)
+		if (
+			matches.length !== 1 ||
+			matches[0]?.id !== album ||
+			matches[0].passphrase !== share
+		)
+			throw Error()
+		return api.finder.probe(
+			AbortSignal.any([
+				job.signal,
+				AbortSignal.timeout(Math.max(1, job.deadline - Date.now() - 5000)),
+			]),
+			share,
+		)
+	}
 	if (action === 'album_probe') {
 		const source = z.enum(['team', 'incoming']).parse(args.source)
 		const recipient = await readFile(path + '.recipient', 'utf8').then(
