@@ -99,3 +99,25 @@ readback. Do not substitute one ID namespace for the other. The probe cannot
 establish permissions on every incoming share, batch limits, locality coverage,
 or another user's actual view. An unsupported source or partial DSM result must
 not be retried.
+
+## Read-only photo search
+
+Keep `synology_movies_find_probe` restricted to the operator. Call it with `{}`
+after pairing. Its structured result contains only `facets`, keyed by
+capability. Each entry has `available` and optionally the negotiated `version`,
+numeric DSM error `code` and sample `count` (up to 16, never a library total).
+For directories, `usable` counts rows with a supported ID and name. For item
+filters, `matching` counts positions unchanged from the unfiltered sample. A
+full match can mean DSM ignored the filter. For address, person and tag, `count`
+measures populated rows, with `share_` marking the paired share. A missing entry
+was not sampled. A successful empty sample cannot establish that the library has
+no matching items.
+
+Private reads use the existing album ticket with request
+`{action:"find", album, offset, query}`. Shared Space supports query types
+`facet` (facet is people, places, concepts or tags), `filter` (same facet plus
+numeric id), `keyword` (text), and `items` (optional additional array of
+address, person or tag). Other albums accept only scoped item reads. Results
+contain availability and, when available, up to 256 choices or items and a next
+offset (zero at the end). Keep IDs and labels inside the trusted service. Never
+log grants, results or search text.

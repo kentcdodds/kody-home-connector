@@ -3856,6 +3856,8 @@ export function createHomeConnectorMcpServer(input: {
 	if (input.movies) {
 		for (const [action, description] of Object.entries({
 			status: 'Read listener and pairing state.',
+			find_probe:
+				'Read-only Photos search availability, versions, sample counts and numeric error codes only.',
 			album_probe:
 				'Operator only. Create, privately share, edit and delete one temporary album. Check that its original photo survives.',
 			album:
