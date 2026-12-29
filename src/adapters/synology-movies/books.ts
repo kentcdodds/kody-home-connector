@@ -34,7 +34,12 @@ const valid = /^[0-9a-f]{64}$/
 
 // Metadata and covers are rebuildable. Bookmarks and device grants are independent
 // of index generations, so a rescan can never move a listener's place.
-export function bookshelf(root: string, dir: string, sharedSecret: string) {
+export function bookshelf(
+	root: string,
+	dir: string,
+	sharedSecret: string,
+	ffmpeg = 'ffmpeg',
+) {
 	let entries = new Map<string, Entry>(),
 		places: Record<string, Position> = {},
 		devices: Record<string, string> = {}
@@ -43,7 +48,8 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		closed = false,
 		scanning = false,
 		again = false,
-		scanned = 0
+		scanned = 0,
+		unsaved = false
 	async function load<T>(name: string, initial: T): Promise<T> {
 		try {
 			const raw = await readFile(join(dir, name), 'utf8')
@@ -117,6 +123,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		}
 		if (chapters[0]?.start !== 0) chapters.unshift({ title: '', start: 0 })
 		let cover = false
+		if (closed) throw Error()
 		await rm(join(dir, id + '.thumb'), { force: true })
 		const art = data.streams.find(
 			(s: { disposition?: { attached_pic: number } }) =>
@@ -126,7 +133,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			try {
 				const resize = (edge: number) =>
 					run(
-						'ffmpeg',
+						ffmpeg,
 						[
 							'-nostdin',
 							'-loglevel',
@@ -180,6 +187,11 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			cover,
 		}
 	}
+	// Stays pending until a save succeeds, so a full disk is retried.
+	async function checkpoint() {
+		await save('index', [...entries.values()])
+		unsaved = false
+	}
 	async function scan() {
 		if (closed) return
 		if (scanning) {
@@ -190,7 +202,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		try {
 			const files = await readdir(root, { withFileTypes: true })
 			const live = new Set<string>()
-			let dirty = 0
+			let changed = 0
 			for (const item of files) {
 				if (closed) return
 				const file = item.name
@@ -214,8 +226,8 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 					if (entries.get(id)?.stamp === stamp) continue
 					const row = await probe(file, id, stamp, info.size)
 					entries.set(id, row)
-					if (++dirty === 1 || dirty % 16 === 0)
-						await save('index', [...entries.values()])
+					unsaved = true
+					if (++changed === 1 || changed % 16 === 0) await checkpoint()
 				} catch {
 					/* Isolate an incomplete import. */
 				}
@@ -223,11 +235,11 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			for (const id of entries.keys())
 				if (!live.has(id)) {
 					entries.delete(id)
-					dirty++
+					unsaved = true
 					await rm(join(dir, id), { force: true })
 					await rm(join(dir, id + '.thumb'), { force: true })
 				}
-			if (dirty) await save('index', [...entries.values()])
+			if (unsaved) await checkpoint()
 			scanned = Date.now()
 		} finally {
 			scanning = false
@@ -240,11 +252,16 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 	function schedule() {
 		if (closed) return
 		clearTimeout(timer)
-		timer = setTimeout(() => void scan().catch(() => {}), 1500)
+		timer = setTimeout(() => {
+			timer = undefined
+			void scan().catch(() => {})
+		}, 1500)
 	}
 	// Some mounts accept a watch but never report changes. Opening a catalog
 	// rechecks the folder, at most every 10 minutes while a watch is active.
 	function opened() {
+		// Reads never postpone a recheck that is already due.
+		if (timer || scanning) return
 		if (!watcher || Date.now() - scanned > 600000) schedule()
 	}
 	async function start() {

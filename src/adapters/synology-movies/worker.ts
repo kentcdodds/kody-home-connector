@@ -157,6 +157,7 @@ async function start(job?: Job, enable = false) {
 			workerData.booksRoot,
 			path + '.books',
 			sharedSecret,
+			workerData.ffmpeg,
 		)
 		void library.start().then(
 			() => {

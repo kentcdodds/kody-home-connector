@@ -15,6 +15,7 @@ export function movies(config: HomeConnectorConfig) {
 			workerData: {
 				path,
 				booksRoot: config.audiobookLibraryPath,
+				ffmpeg: config.ffmpegPath,
 				sharedSecret: config.sharedSecret,
 			},
 			execArgv: [],
