@@ -141,6 +141,22 @@ test.skipIf(
 				(await readFile(join(data, 'index'), 'utf8')).startsWith('enc:v1:'),
 			).toBe(true)
 			expect((await readFile(file)).equals(original)).toBe(true)
+			// A shorter recording under the same name must not resume past its end.
+			const shorter = join(dir, 'shorter.m4b')
+			execFileSync('ffmpeg', [
+				...['-v', 'error', '-f', 'lavfi', '-i', 'sine=d=1'],
+				...['-c:a', 'aac', '-f', 'mp4', shorter],
+			])
+			await rename(shorter, file)
+			await expect
+				.poll(
+					async () => {
+						const row = await (await request(second, '/item')).json()
+						return row.duration < 1234 && row.at === undefined
+					},
+					{ timeout: 8000 },
+				)
+				.toBe(true)
 			await rename(root, join(dir, 'offline'))
 			await expect(
 				request(second, '/audio', { Range: 'bytes=0-2' }),

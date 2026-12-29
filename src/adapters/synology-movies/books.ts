@@ -50,7 +50,8 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		timer: NodeJS.Timeout | undefined,
 		closed = false,
 		scanning = false,
-		again = false
+		again = false,
+		scanned = 0
 	async function load<T>(name: string, initial: T): Promise<T> {
 		try {
 			const raw = await readFile(join(dir, name), 'utf8')
@@ -235,6 +236,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			if (dirty) await save('index', [...entries.values()])
 		} finally {
 			scanning = false
+			scanned = Date.now()
 			if (again) {
 				again = false
 				schedule()
@@ -245,6 +247,11 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		if (closed) return
 		clearTimeout(timer)
 		timer = setTimeout(() => void scan().catch(() => {}), 1500)
+	}
+	// Some mounts accept a watch but never report changes. Opening a catalog
+	// rechecks the folder, at most every 10 minutes while a watch is active.
+	function opened() {
+		if (!watcher || Date.now() - scanned > 600000) schedule()
 	}
 	async function start() {
 		await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -264,9 +271,14 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		}
 		void scan().catch(() => {})
 	}
+	// A replacement recording can be shorter than the saved place.
+	function place(e: Entry) {
+		const saved = places[e.id]
+		return saved && saved.at <= e.duration ? saved : undefined
+	}
 	function view(e: Entry, full = false) {
 		const { file: _file, chapters, ...summary } = e
-		const at = places[e.id]?.at
+		const at = place(e)?.at
 		const chapter = at ? chapters.findLastIndex((ch) => ch.start <= at) : -1
 		const resumeChapter =
 			chapter < 0
@@ -276,7 +288,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			...summary,
 			resumeChapter,
 			...(full ? { chapters } : {}),
-			...places[e.id],
+			...place(e),
 		}
 	}
 	async function remoteView(e: Entry, full = false) {
@@ -313,6 +325,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			return { book: row ? await remoteView(row, true) : null }
 		}
 		if (typeof input.query === 'string') {
+			opened()
 			const query = input.query.toLowerCase()
 			const found = [...entries.values()]
 				.filter((e) =>
@@ -343,7 +356,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		if (!key || !Object.values(devices).includes(key)) return empty(403)
 		const path = new URL(req.url).pathname
 		if (path === '/books' && req.method === 'GET') {
-			if (!watcher) schedule()
+			opened()
 			return json({
 				books: [...entries.values()].map((e) => view(e)),
 				indexing: scanning,
