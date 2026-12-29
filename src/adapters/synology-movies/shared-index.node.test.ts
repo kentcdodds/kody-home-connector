@@ -341,3 +341,44 @@ test('a poisoned item isolates to one slot, time windows preserve tied timestamp
 		await close()
 	}
 })
+
+test('directory places use encrypted exact membership across restart, including intersections and misses', async () => {
+	const { api, store, run, close } = await setup()
+	try {
+		api.directory = async (key) =>
+			key === 'places' ? [{ id: 8, name: 'Hill', count: 2 }] : []
+		const rows = api.rows
+		api.rows = async (...args) =>
+			(await rows(...args)).map((v) => ({
+				...v,
+				place: v.id % 2 ? 'Hill, North' : 'Hill, South',
+				people: v.id % 2 ? v.people : [],
+			}))
+		let calls = 0
+		api.matches = async (q) => {
+			calls++
+			expect(q).toEqual({ facet: 'places', id: 8 })
+			return new Set([2, 3])
+		}
+		for (let i = 0; i < 2; i++) {
+			const index = await store.begin(team, async () => api)
+			await index.refresh()
+			expect(index.status().placesReady).toBe(1)
+			const start = JSON.parse(JSON.stringify(await run('start')))
+			const place = start.places.find(
+				(p: { name: string }) => p.name === 'Hill',
+			).id
+			expect(await run('open', { place })).toMatchObject({ count: 2 })
+			expect(
+				await run('open', { place, person: start.people[0].id }),
+			).toMatchObject({ count: 1 })
+			expect(await run('suggest', { text: 'nothing' })).toMatchObject({
+				suggestions: [],
+			})
+			expect(calls).toBe(1)
+			await store.stop()
+		}
+	} finally {
+		await close()
+	}
+})

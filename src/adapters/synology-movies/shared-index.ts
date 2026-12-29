@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto'
 import { setTimeout as pause } from 'node:timers/promises'
 import type { albumApi } from './album-api.ts'
+
+export const normalize = (s: string) =>
+	s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().trim()
 
 export type API = Awaited<
 	ReturnType<ReturnType<typeof albumApi>['finder']['index']>
@@ -262,11 +266,87 @@ export function sharedIndex(
 			if (!light) await checkpoint()
 		}
 	}
+	// A directory can describe a district, a whole region, or one of several
+	// identically named towns. Cache exact native membership, never a prefix
+	// guess. Keep the encrypted side file separate from the large v2 reader.
+	const side = 'places-' + album
+	let owner: Index | undefined
+	let revision = ''
+	let missing: number[] = []
+	let memberships = new Map<number, Set<number>>()
+	let wanted: number | undefined
+	async function preparePlaces(index: Index) {
+		if (owner === index) return
+		const labels = new Set(
+			index.entries.map((v) => v.place && normalize(v.place)),
+		)
+		const candidates = index.places
+			.filter((v) => v.count !== 0 && !labels.has(normalize(v.name)))
+			.sort((a, b) => (b.count ?? 0) - (a.count ?? 0))
+			.map((v) => v.id)
+		const version = createHash('sha256')
+			.update(
+				JSON.stringify([
+					index.verified,
+					index.entries.map((v) => v.id),
+					candidates,
+				]),
+			)
+			.digest('hex')
+		const cached = candidates.length
+			? await load<{ revision: string; rows: [number, number[]][] }>(side)
+			: undefined
+		memberships = new Map(
+			cached?.revision === version
+				? cached.rows.map(([key, ids]) => [key, new Set(ids)])
+				: [],
+		)
+		revision = version
+		missing = candidates
+		owner = index
+	}
+	async function warmPlaces(api: API, index: Index) {
+		await preparePlaces(index)
+		const queue = missing.slice(0, 120)
+		if (wanted !== undefined && missing.includes(wanted)) queue.unshift(wanted)
+		const targets = [...new Set(queue)]
+			.filter((id) => !memberships.has(id))
+			.slice(0, 8)
+		if (!targets.length) return
+		const known = new Set(index.entries.map((v) => v.id))
+		const began = now()
+		let changed = false
+		for (const id of targets) {
+			await yieldRead()
+			try {
+				const ids = await api.matches({ facet: 'places', id }, check, yieldRead)
+				if ([...ids].some((key) => !known.has(key))) break
+				memberships.set(id, ids)
+				changed = true
+				if (wanted === id) wanted = undefined
+			} catch (e) {
+				check()
+				error = classify(e)
+				retries++
+				missing = [...missing.filter((key) => key !== id), id]
+				break
+			}
+			if (now() - began >= 5000) break
+		}
+		if (changed)
+			await persist(side, {
+				revision,
+				rows: [...memberships].map(([id, set]) => [id, [...set]]),
+			})
+	}
 	async function cycle() {
 		if (!loaded) {
 			const old = await load<Index>(main)
 			if (old && old.stamp === stamp(old.entries.length)) {
 				good = old
+				// Persist a stable verification epoch for legacy readers in memory
+				// separately from the revision used by the place cache.
+				await preparePlaces(old)
 				good.verified ??= now()
 				finished = now()
 				total = old.entries.length
@@ -292,6 +372,7 @@ export function sharedIndex(
 				mapped = false
 				await discard()
 			}
+			await warmPlaces(api, old)
 			return
 		}
 		if (draft.stamp !== stamp(current.count) || head !== current.first) {
@@ -389,6 +470,7 @@ export function sharedIndex(
 		draft = blank()
 		positions = []
 		await discard()
+		await warmPlaces(api, good)
 	}
 	function schedule() {
 		if (job || signal.aborted) return
@@ -419,6 +501,14 @@ export function sharedIndex(
 			positions,
 			total,
 			ready: mapped,
+			place: (id: number) => {
+				const hit = owner === good ? memberships.get(id) : undefined
+				if (!hit) {
+					wanted = id
+					schedule()
+				}
+				return hit
+			},
 		}),
 		refresh: () => {
 			schedule()
@@ -434,6 +524,8 @@ export function sharedIndex(
 			indexed: draft.stamp ? draft.entries.length : (good?.entries.length ?? 0),
 			positions: positions.length,
 			complete: !!good,
+			placesReady: memberships.size,
+			placesTotal: missing.length,
 			skipped,
 			retries,
 			pages,
