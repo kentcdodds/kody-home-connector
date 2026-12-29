@@ -60,6 +60,7 @@ export function albumApi(
 	binding: Binding,
 	signal: AbortSignal,
 	transport = fetch,
+	deadline = 4500,
 ) {
 	// DSM's numeric error code only, for the operator probe.
 	let code: number | undefined
@@ -82,7 +83,7 @@ export function albumApi(
 			{
 				method: 'POST',
 				redirect: 'error',
-				signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]),
+				signal: AbortSignal.any([signal, AbortSignal.timeout(deadline)]),
 				headers: { Cookie: 'id=' + binding.sid },
 				body,
 			},
@@ -96,7 +97,7 @@ export function albumApi(
 			if (done) break
 			if ((size += bytes.length) > 4000000) {
 				await reader.cancel()
-				throw Error()
+				throw new RangeError()
 			}
 			chunks.push(Buffer.from(bytes))
 		}

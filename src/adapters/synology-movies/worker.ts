@@ -16,11 +16,24 @@ import { promisify } from 'node:util'
 import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
 import { gateway } from './gateway.ts'
-import { library, type Binding } from './library.ts'
+import { library, opaque, type Binding } from './library.ts'
 import { defaultInterface, listen } from './tls.ts'
 
 const { path, sharedSecret } = workerData
 const results = resultStore(path, sharedSecret)
+let leases = 0
+const registrations = new Set<Promise<void>>()
+let probes = 0
+function priority<T extends unknown[], R>(read: (...args: T) => Promise<R>) {
+	return async (...args: T) => {
+		leases++
+		try {
+			return await read(...args)
+		} finally {
+			leases--
+		}
+	}
+}
 type State = {
 	key: string
 	journal?: Journal
@@ -60,6 +73,7 @@ async function save(next: State, job: Job) {
 	state = next
 }
 async function stop() {
+	await results.stop()
 	service = undefined
 	const old = listener
 	listener = undefined
@@ -88,8 +102,8 @@ async function start(job?: Job, enable = false) {
 		results.get,
 	)
 	const next = gateway({
-		resolve,
-		photo,
+		resolve: priority(resolve),
+		photo: priority(photo),
 		async redeem(ticket) {
 			const response = await fetch(authority, {
 				method: 'POST',
@@ -114,6 +128,7 @@ async function start(job?: Job, enable = false) {
 		check(job)
 		if (enable && job) await save({ ...state, enabled: true }, job)
 		service = next
+		await beginIndex(binding)
 	} catch (error) {
 		await stop()
 		throw error
@@ -140,7 +155,12 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { enabled: false }
 	}
 	if (action === 'status')
-		return { prepared: !!state, bound: !!state?.binding, enabled: !!listener }
+		return {
+			prepared: !!state,
+			bound: !!state?.binding,
+			enabled: !!listener,
+			...(state?.enabled && { index: results.status() ?? null }),
+		}
 	if (action === 'prepare' && !state) {
 		const { privateKey } = await promisify(generateKeyPair)('rsa', {
 			modulusLength: 3072,
@@ -204,6 +224,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		return { bound: true }
 	}
 	if (!state.binding) throw Error()
+
 	if (action === 'find_probe') {
 		const api = albumApi(state.binding, job.signal)
 		const { album, share } = state.binding
@@ -216,13 +237,14 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			matches[0].passphrase !== share
 		)
 			throw Error()
-		return api.finder.probe(
+		const sample = await api.finder.probe(
 			AbortSignal.any([
 				job.signal,
 				AbortSignal.timeout(Math.max(1, job.deadline - Date.now() - 5000)),
 			]),
 			share,
 		)
+		return { ...sample, index: results.status() ?? null }
 	}
 	if (action === 'album_probe') {
 		const source = z.enum(['team', 'incoming']).parse(args.source)
@@ -249,6 +271,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		if (response.status !== 200) throw Error()
 		const grant = await response.json()
 		check(job)
+		if (!results.status()) await beginIndex(state.binding)
 		const journal = structuredClone(
 			state.journal ?? { created: {}, receipts: {} },
 		)
@@ -293,8 +316,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 let queue = Promise.resolve()
 // Registration normally runs independently to meet its short playback deadline.
 // An operator probe is exclusive even with respect to in-flight registrations.
-const registrations = new Set<Promise<void>>()
-let probes = 0
+
 const active = new Map<number, AbortController>()
 parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 	if (cancel) {
@@ -338,3 +360,23 @@ parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 		void job.finally(() => registrations.delete(job))
 	} else queue = queue.then(run)
 })
+
+async function beginIndex(binding: Binding) {
+	await results.begin(
+		opaque('home.team.v1', binding.album, binding.share),
+		async (signal) => {
+			const api = albumApi(binding, signal, fetch, 30000)
+			const paired = (await api.albums(true)).filter(
+				(a) => a.id === binding.album || a.passphrase === binding.share,
+			)
+			if (
+				paired.length !== 1 ||
+				paired[0]?.id !== binding.album ||
+				paired[0]?.passphrase !== binding.share
+			)
+				throw Error()
+			return api.finder.index()
+		},
+		() => leases > 0 || registrations.size > 0 || probes > 0,
+	)
+}
