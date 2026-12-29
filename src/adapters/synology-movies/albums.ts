@@ -1,3 +1,4 @@
+import { lookup, type resultStore } from './results.ts'
 import { findRequest } from './finder.ts'
 import { z } from 'zod'
 import { opaque, type Binding } from './library.ts'
@@ -19,6 +20,7 @@ const photos = z
 const date = z.iso.date().optional()
 const request = z.discriminatedUnion('action', [
 	findRequest,
+	lookup,
 	z.strictObject({ action: z.literal('catalog') }),
 	z.strictObject({
 		action: z.literal('search'),
@@ -73,6 +75,7 @@ export async function manage(
 	journal: Journal,
 	persist: (journal: Journal) => Promise<void>,
 	recipient?: number,
+	results?: ReturnType<typeof resultStore>,
 ) {
 	const { request: r, actor, until: granted } = grant.parse(raw)
 	// The issuer's clock may run ahead. Shorten a long grant rather than refuse it.
@@ -106,6 +109,28 @@ export async function manage(
 			throw Error()
 		reason = 'ownership'
 		const team = opaque('home.team.v1', binding.album, binding.share)
+		// A Shared Space search needs only the verified pairing. Do not wait
+		// on the unrelated personal album inventory for every virtual tile.
+		if (r.action === 'lookup' && results) {
+			const entry = r.album ? await results.get(r.album) : undefined
+			if ((entry?.album ?? r.album ?? team) === team) {
+				fresh()
+				const index = await api.finder.index()
+				const result = await results.search(
+					r,
+					team,
+					(id) => {
+						if (id !== team) throw Error()
+						return undefined
+					},
+					() => false,
+					index,
+					fresh,
+				)
+				fresh()
+				return result
+			}
+		}
 		const me = await api.me()
 		if (!positive(me)) throw Error()
 		const owned = async () =>
@@ -154,6 +179,21 @@ export async function manage(
 				throw Error()
 			}
 			return matches[0]!
+		}
+		if (r.action === 'lookup') {
+			if (!results) throw Error()
+			fresh()
+			const index = await api.finder.index()
+			const result = await results.search(
+				r,
+				team,
+				source,
+				(a) => mine.includes(a),
+				index,
+				fresh,
+			)
+			fresh()
+			return result
 		}
 		if (r.action === 'find') {
 			const row = source(r.album)
@@ -363,6 +403,8 @@ export async function manage(
 		await persist(journal)
 		return result
 	} catch {
+		if (r.action === 'lookup' && reason === ('share' as Reason))
+			return { missing: true }
 		if (sent) return { state: 'uncertain' as const }
 		if (!receipt || r.action === 'status' || previous) throw Error()
 		const rejected: Receipt = { state: 'rejected', reason }

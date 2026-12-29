@@ -1,3 +1,4 @@
+import type { resultStore } from './results.ts'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { clean } from './jpeg.ts'
@@ -55,6 +56,7 @@ export function library(
 	transport = fetch,
 	now = Date.now,
 	signal?: AbortSignal,
+	snapshot?: ReturnType<typeof resultStore>['get'],
 ) {
 	const Cookie = 'id=' + binding.sid
 	async function query(
@@ -205,7 +207,31 @@ export function library(
 		limit: number,
 		still: boolean,
 	) {
-		const { team, passphrase, own } = await select(album, offset)
+		const found =
+			snapshot && album.startsWith('f1ad0001')
+				? await snapshot(album)
+				: undefined
+		const selected = found?.rows[offset]
+		if (found && !selected) throw new PastEnd()
+		if (selected) {
+			offset = selected[0]
+			limit = 1
+		}
+		const { team, passphrase, own } = await select(
+			found?.album ?? album,
+			offset,
+		)
+		if (found && team) {
+			const { count } = await query(
+				'SYNO.FotoTeam.Browse.Item',
+				'1',
+				'count',
+				{},
+			)
+			if (!Number.isSafeInteger(count)) throw Error()
+			offset += Number(count) - found.count
+			if (offset < 0) throw new PastEnd()
+		}
 		const items = await list<Item>(
 			team ? 'SYNO.FotoTeam.Browse.Item' : 'SYNO.Foto.Browse.Item',
 			team || own ? '1' : '7',
@@ -224,6 +250,7 @@ export function library(
 						: { passphrase: JSON.stringify(passphrase) }),
 			},
 		)
+		if (selected && items[0]?.id !== selected[1]) throw new PastEnd()
 		return { items, team, passphrase, own }
 	}
 	type Scope = { space: string; scope: Record<string, string> }
