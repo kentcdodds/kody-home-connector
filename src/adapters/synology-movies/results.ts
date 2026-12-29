@@ -11,7 +11,13 @@ import {
 import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
 import { opaque } from './library.ts'
-import type { AlbumRow, albumApi } from './album-api.ts'
+import type { AlbumRow } from './album-api.ts'
+import {
+	sharedIndex,
+	type API,
+	type Index,
+	type Entry,
+} from './shared-index.ts'
 
 const handle = z.string().regex(/^[a-f0-9]{64}$/)
 const label = z
@@ -41,18 +47,6 @@ export const lookup = z.strictObject({
 	limit: z.number().int().min(1).max(1000).optional(),
 })
 type Lookup = z.infer<typeof lookup>
-type API = Awaited<ReturnType<ReturnType<typeof albumApi>['finder']['index']>>
-type Row = Awaited<ReturnType<API['rows']>>[number]
-type Entry = Row & { day: string; offset: number }
-type Directory = Awaited<ReturnType<API['directory']>>
-type Index = {
-	stamp: string
-	entries: Entry[]
-	concepts: Directory
-	places: Directory
-	tags: Directory
-	people: Directory
-}
 type Snapshot = {
 	album: string
 	name: string
@@ -133,6 +127,33 @@ export function resultStore(path: string, sharedSecret: string) {
 	const indexes = new Map<string, Index>()
 	let work: Promise<void> | undefined
 	let generation = 0
+	let service: ReturnType<typeof sharedIndex> | undefined
+	let shared = ''
+	async function stop() {
+		const old = service
+		service = undefined
+		await old?.stop()
+	}
+	async function begin(
+		team: string,
+		connect: (signal: AbortSignal) => Promise<API>,
+		busy = () => false,
+		now = Date.now,
+	) {
+		await stop()
+		shared = team
+		const epoch = generation
+		service = sharedIndex(
+			team,
+			connect,
+			(key, data) => save(key, data, epoch),
+			load,
+			(key) => rm(root + '/' + key, { force: true }),
+			busy,
+			now,
+		)
+		return service
+	}
 	async function save(key: string, data: unknown, epoch: number) {
 		if (epoch !== generation) throw Error()
 		await mkdir(root, { recursive: true, mode: 0o700 })
@@ -147,7 +168,12 @@ export function resultStore(path: string, sharedSecret: string) {
 		await rename(file + '.new', file)
 	}
 	async function load<T>(key: string): Promise<T | undefined> {
-		if (!/^(?:index-)?[a-f0-9]{64}$/.test(key)) throw Error()
+		if (
+			!/^(?:(?:index-|progress-)?[a-f0-9]{64}|part-[a-f0-9]{64}-[0-9]+)$/.test(
+				key,
+			)
+		)
+			throw Error()
 		try {
 			const raw = await readFile(root + '/' + key, 'utf8')
 			if (!raw.startsWith('enc:v1:')) return
@@ -174,6 +200,7 @@ export function resultStore(path: string, sharedSecret: string) {
 	}
 	async function clear() {
 		generation++
+		await stop()
 		indexes.clear()
 		memory.clear()
 		await rm(root, { recursive: true, force: true })
@@ -193,7 +220,15 @@ export function resultStore(path: string, sharedSecret: string) {
 		const album = snapshot?.album ?? key
 		const row = source(album)
 		if (row && row.item_count > 1000000) throw Error()
-		const total = row ? row.item_count : await api.count()
+		const view = !row && shared === team ? service?.view() : undefined
+		if (!row && !view && !snapshot) throw Error()
+		const total = row
+			? row.item_count
+			: snapshot
+				? await api.count()
+				: view!.complete
+					? view!.data.entries.length
+					: view!.total
 		const offset = r.offset ?? 0
 		if (snapshot) {
 			const { rows, name } = snapshot
@@ -231,99 +266,100 @@ export function resultStore(path: string, sharedSecret: string) {
 			row?.update_time,
 			row?.modify_time,
 		])
-		let index = indexes.get(album) ?? (await load<Index>('index-' + album))
-		if (!index || index.stamp !== stamp) {
-			index = {
-				stamp,
-				entries: [],
-				concepts: [],
-				places: [],
-				tags: [],
-				people: [],
+		let data: Index
+		if (view) data = view.data
+		else {
+			let index = indexes.get(album) ?? (await load<Index>('index-' + album))
+			if (!index || index.stamp !== stamp) {
+				index = {
+					stamp,
+					entries: [],
+					concepts: [],
+					places: [],
+					tags: [],
+					people: [],
+				}
 			}
-		}
-		indexes.delete(album)
-		let retained = total
-		for (const saved of indexes.values()) retained += saved.entries.length
-		while (indexes.size && (indexes.size >= 8 || retained > 150000)) {
-			const oldest = indexes.keys().next().value!
-			retained -= indexes.get(oldest)!.entries.length
-			indexes.delete(oldest)
-		}
-		indexes.set(album, index)
-		const data = index
-		let firstPage: () => void = () => {}
-		const ready = new Promise<void>((resolve) => {
-			firstPage = resolve
-		})
-		async function fill() {
-			if (data.entries.length === 0 && !row) {
-				for (const facet of ['people', 'places', 'concepts', 'tags'] as const) {
-					fresh()
+			indexes.delete(album)
+			let retained = total
+			for (const saved of indexes.values()) retained += saved.entries.length
+			while (indexes.size && (indexes.size >= 8 || retained > 150000)) {
+				const oldest = indexes.keys().next().value!
+				retained -= indexes.get(oldest)!.entries.length
+				indexes.delete(oldest)
+			}
+			indexes.set(album, index)
+			data = index
+			let firstPage: () => void = () => {}
+			const ready = new Promise<void>((resolve) => {
+				firstPage = resolve
+			})
+			async function fill() {
+				while (data.entries.length < total) {
 					if (epoch !== generation) throw Error()
-					data[facet] = await api.directory(facet, fresh).catch(() => [])
-				}
-			}
-			const people = new Map(data.people.map((p) => [p.id, p]))
-			while (data.entries.length < total) {
-				if (epoch !== generation) throw Error()
-				fresh()
-				const start = data.entries.length
-				const batch = await api.rows(
-					row,
-					!!row && owned(row),
-					start,
-					Math.min(1000, total - start),
-				)
-				if (!batch.length || data.entries.length + batch.length > total)
-					throw Error()
-				for (const v of batch) {
-					const day =
-						v.time && v.time >= -2208988800 && v.time < 4102444800
-							? new Date(v.time * 1000).toISOString().slice(0, 10)
-							: ''
-					data.entries.push({
-						...v,
-						people: v.people.map((p) => people.get(p.id) ?? p),
-						day,
-						offset: data.entries.length,
-					})
-				}
-				firstPage()
-				// Yield between pages so playback and still leases keep their own deadlines.
-				await new Promise((resolve) => setImmediate(resolve))
-			}
-			await save('index-' + album, data, epoch)
-		}
-		if (data.entries.length < total) {
-			if (work) await work.catch(() => {})
-			fresh()
-			if (data.entries.length < total) {
-				work = fill().finally(() => {
-					work = undefined
-				})
-				if (r.op === 'start') {
-					// Do not hold the first screen behind the entire index. A subsequent
-					// open joins the in-flight work. A new grant resumes an interrupted scan.
-					let timer: ReturnType<typeof setTimeout> | undefined
-					try {
-						await Promise.race([
-							work,
-							ready.then(
-								() =>
-									new Promise<void>((resolve) => {
-										timer = setTimeout(resolve, 500)
-									}),
-							),
-						])
-					} finally {
-						clearTimeout(timer)
+					fresh()
+					const start = data.entries.length
+					const batch = await api.rows(
+						row,
+						!!row && owned(row),
+						start,
+						Math.min(1000, total - start),
+					)
+					if (!batch.length || data.entries.length + batch.length > total)
+						throw Error()
+					for (const v of batch) {
+						const day =
+							v.time && v.time >= -2208988800 && v.time < 4102444800
+								? new Date(v.time * 1000).toISOString().slice(0, 10)
+								: ''
+						data.entries.push({
+							...v,
+
+							day,
+							offset: data.entries.length,
+						})
 					}
-				} else await work
+					firstPage()
+					// Yield between pages so playback and still leases keep their own deadlines.
+					await new Promise((resolve) => setImmediate(resolve))
+				}
+				await save('index-' + album, data, epoch)
+			}
+			if (data.entries.length < total) {
+				if (work) await work.catch(() => {})
+				fresh()
+				if (data.entries.length < total) {
+					work = fill().finally(() => {
+						work = undefined
+					})
+					if (r.op === 'start') {
+						// Do not hold the first screen behind the entire index. A subsequent
+						// open joins the in-flight work. A new grant resumes an interrupted scan.
+						let timer: ReturnType<typeof setTimeout> | undefined
+						try {
+							await Promise.race([
+								work,
+								ready.then(
+									() =>
+										new Promise<void>((resolve) => {
+											timer = setTimeout(resolve, 500)
+										}),
+								),
+							])
+						} finally {
+							clearTimeout(timer)
+						}
+					} else await work
+				}
 			}
 		}
 		fresh()
-		if (r.op === 'days') return days(data.entries, r.month!)
+		const partial = view && !view.complete
+		const pending = { pending: true }
+		if (r.op === 'days') {
+			if (partial && !view.ready) return pending
+			return days(partial ? view.positions : data.entries, r.month!)
+		}
 		const anniversary = (r.today ?? new Date().toISOString()).slice(5, 10)
 		const q = parse(r)
 		type Group = 'person' | 'place' | 'subject' | 'year'
@@ -351,12 +387,12 @@ export function resultStore(path: string, sharedSecret: string) {
 			return keys.get(k)!
 		}
 		function add(group: Group, value: string, name: string, v: Entry) {
-			if (!name || !named(name)) return
+			if (!name) return
 			const id = token(group, value),
 				map = groups[group]
 			const prev = map.get(id)
 			if (prev) prev.count++
-			else
+			else if (named(name))
 				map.set(id, { id, name, count: 1, cover: { album, offset: v.offset } })
 		}
 		let videos = 0,
@@ -371,13 +407,14 @@ export function resultStore(path: string, sharedSecret: string) {
 			if (v.type === 'video' && !videos++) videoAt = v.offset
 			if (v.day.slice(5) === anniversary && !onThisDay++) dayAt = v.offset
 		}
-		const localities = new Set(
-			[...groups.place.values()].map((p) => normalize(p.name)),
+		const localities = new Map(
+			[...groups.place.values()].map((p) => [normalize(p.name), p]),
 		)
+		const aliases = new Map<string, Choice>()
 		for (const facet of ['people', 'places', 'tags', 'concepts'] as const)
 			for (const v of data[facet] ?? []) {
 				if (!named(v.name)) continue
-				if (facet === 'places' && localities.has(normalize(v.name))) continue
+
 				const group =
 					facet === 'people'
 						? 'person'
@@ -389,7 +426,12 @@ export function resultStore(path: string, sharedSecret: string) {
 					(facet === 'people' ? '' : facet === 'tags' ? 'tag' : 'concept') +
 						v.id,
 				)
-				const local = groups[group].get(id)
+				const local =
+					facet === 'places'
+						? localities.get(normalize(v.name))
+						: groups[group].get(id)
+				if (local && facet === 'places') aliases.set(id, local)
+				if (local && partial) local.native = { facet, id: v.id }
 				if (local && v.count && data.entries.length < total)
 					local.count = v.count
 				if (!local && v.count !== 0)
@@ -421,7 +463,7 @@ export function resultStore(path: string, sharedSecret: string) {
 							.map(clean)
 					: undefined
 			return {
-				pending: data.entries.length < total || undefined,
+				pending: partial || data.entries.length < total || undefined,
 				people: list('person'),
 				places: list('place'),
 				subjects: list('subject'),
@@ -471,13 +513,16 @@ export function resultStore(path: string, sharedSecret: string) {
 						filter: { album, text: r.text },
 					})
 			}
-			return { suggestions: [...extra, ...suggestions].slice(0, 10) }
+			return {
+				suggestions: [...extra, ...suggestions].slice(0, 10),
+				...(partial && pending),
+			}
 		}
 		let rest = q.rest
 		const select: Partial<Record<Group, Choice>> = {}
 		for (const group of ['person', 'place', 'subject'] as const) {
 			const match = r[group]
-				? groups[group].get(r[group])
+				? (groups[group].get(r[group]) ?? aliases.get(r[group]))
 				: sorted(group)
 						.sort((a, b) => b.name.length - a.name.length)
 						.find(
@@ -485,19 +530,54 @@ export function resultStore(path: string, sharedSecret: string) {
 								rest &&
 								(' ' + rest + ' ').includes(' ' + normalize(c.name) + ' '),
 						)
-			if (r[group] && !match) throw Error()
+			if (r[group] && !match) {
+				if (partial) return pending
+				throw Error()
+			}
 			if (match) {
 				select[group] = match
 				rest = rest.replace(normalize(match.name), '').trim()
 			}
 		}
 		const matches: Set<number>[] = []
-		for (const c of Object.values(select))
-			if (c.native) matches.push(await api.matches(c.native, fresh))
+		if (partial && !view.ready) return pending
+		if (partial) {
+			const filters = Object.values(select)
+			if (filters.some((c) => !c.native)) return pending
+			const from = r.from ?? q.iso ?? (q.year ? q.year + '-01-01' : undefined)
+			const to = r.to ?? q.iso ?? (q.year ? q.year + '-12-31' : undefined)
+			if (filters.length || from || to) {
+				try {
+					matches.push(
+						await api.matches(
+							{
+								facets: filters.map((c) => c.native!),
+								from: from ? Date.parse(from) / 1000 : undefined,
+								to: to ? Date.parse(to) / 1000 + 86399 : undefined,
+							},
+							fresh,
+						),
+					)
+				} catch {
+					fresh()
+					return pending
+				}
+			}
+		} else {
+			for (const c of Object.values(select))
+				if (c.native) matches.push(await api.matches(c.native, fresh))
+		}
 		if (rest && !row) matches.push(await api.matches({ text: rest }, fresh))
-		const rows = data.entries
+		const pool = partial ? view.positions : data.entries
+		if (partial && matches.length) {
+			const ids = new Set(pool.map((v) => v.id))
+			if (matches.some((set) => [...set].some((id) => !ids.has(id))))
+				return pending
+		}
+		const rows = pool
 			.filter(
 				(v) =>
+					!!v.id &&
 					(!q.iso || v.day === q.iso) &&
 					(!q.date || v.day.slice(8) === q.date) &&
 					(!q.year || v.day.startsWith(q.year)) &&
@@ -578,5 +658,5 @@ export function resultStore(path: string, sharedSecret: string) {
 		}
 		return { id, name, count: rows.length }
 	}
-	return { search, get, clear }
+	return { search, get, clear, begin, stop, status: () => service?.status() }
 }

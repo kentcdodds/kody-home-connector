@@ -103,10 +103,10 @@ not be retried.
 ## Read-only photo search
 
 Keep `synology_movies_find_probe` restricted to the operator. Call it with `{}`
-after pairing. Its structured result contains only `facets`, keyed by
-capability. Each entry has `available` and optionally the negotiated `version`,
-numeric DSM error `code` and sample `count` (up to 16, never a library total).
-For directories, `usable` counts rows with a supported ID and name. For item
+after pairing. Its structured result includes `facets`, keyed by capability.
+Each entry has `available` and optionally the negotiated `version`, numeric DSM
+error `code` and sample `count` (up to 16, never a library total). For
+directories, `usable` counts rows with a supported ID and name. For item
 filters, `matching` counts positions unchanged from the unfiltered sample. A
 full match can mean DSM ignored the filter. For address, person and tag, `count`
 measures populated rows, with `share_` marking the paired share. A missing entry
@@ -134,6 +134,19 @@ a local index. Open stores a random result handle and a newest-first snapshot of
 item identities. Resolve returns a bounded window of source positions and opaque
 identity checks for the trusted reader. The original pairing and source must
 still be present. Keep the encrypted sibling `.find` directory private and out
-of backups. Disable removes it. The newest 256 results survive restarts. While a
-cold scan is running, start may return `pending: true`. A subsequent request
-joins the scan.
+of backups. Disable removes it. The newest 256 results survive restarts. The
+enabled reader owns the Shared Space scan. A cold lookup can return
+`pending: true`. Recheck with a fresh grant. Directory suggestions arrive first,
+then the ordered item map supports native searches while metadata fills in.
+Requests never join the background scan. The worker keeps its last complete
+encrypted index across updates, verifies the top each minute, checks metadata
+daily and checkpoints every 2,000 rows. A new pairing or disable clears saved
+results and progress.
+
+Keep `synology_movies_status` restricted to operators. Call it with `{}` for
+`index` when enabled, also included in the operator probe. `complete` means a
+committed index is available. `indexed` tracks the replacement during a refresh.
+`positions` counts rows in the temporary native-search map. Other fields are
+`total`, `pages`, `pageSize`, `skipped`, `retries`, `lastMs`, `elapsedMs` and
+optional `lastError` (class only). No provider request, names, dates,
+identifiers or exception messages are included in this diagnostic.

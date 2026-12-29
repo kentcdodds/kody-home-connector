@@ -352,21 +352,22 @@ export function finder(
 		return { facets }
 	}
 	async function index() {
-		const version = await discover()
+		let versions: ReturnType<typeof discover> | undefined
+		const version = async (key: Api) => (await (versions ??= discover()))(key)
 		return {
 			async count() {
 				const result = await call(
 					apis.items,
 					'count',
 					{},
-					version('items') ?? 1,
+					(await version('items')) ?? 1,
 				)
 				return z
 					.object({ count: z.number().int().min(0).max(1000000) })
 					.parse(result).count
 			},
 			async directory(key: Facet, fresh: () => void) {
-				const v = version(key)
+				const v = await version(key)
 				if (!v) return []
 				const result = []
 				for (let offset = 0; offset < 10000; offset += 1000) {
@@ -384,9 +385,11 @@ export function finder(
 				owned: boolean,
 				offset: number,
 				limit: number,
+				light = false,
+				end?: number,
 			) {
 				const key = source ? 'share' : 'items'
-				const v = version(key)
+				const v = await version(key)
 				if (!v) throw Error()
 				const scope = source
 					? owned
@@ -395,10 +398,19 @@ export function finder(
 					: { sort_by: 'takentime', sort_direction: 'desc' }
 				const rows = await page(key, v, offset, limit, {
 					...scope,
-					additional: ['person', 'address', 'tag'],
+					...(end !== undefined && { end_time: end }),
+					...(!light && { additional: ['person', 'address', 'tag'] }),
 				})
 				return rows.map((r) => {
-					const { id, type, time, additional: a } = item.parse(r)
+					const parsed = item.safeParse(r)
+					if (!parsed.success && source) throw Error()
+					// Keep a tombstone so later positions never shift.
+					const {
+						id,
+						type,
+						time,
+						additional: a,
+					} = parsed.data ?? { id: 0, type: '', time: 0, additional: undefined }
 					const address = a?.address
 					return {
 						id,
@@ -428,16 +440,31 @@ export function finder(
 				})
 			},
 			async matches(
-				query: { text: string } | { facet: Facet; id: number },
+				query:
+					| { text: string }
+					| { facet: Facet; id: number }
+					| {
+							facets: { facet: Facet; id: number }[]
+							from?: number
+							to?: number
+					  },
 				fresh: () => void,
 			) {
 				const key = 'text' in query ? 'keyword' : 'items'
-				const v = version(key)
+				const v = await version(key)
 				if (!v) throw Error()
 				const fields =
 					'text' in query
 						? { keyword: query.text }
-						: { [filters[query.facet]]: query.id }
+						: 'facets' in query
+							? {
+									...Object.fromEntries(
+										query.facets.map((f) => [filters[f.facet], f.id]),
+									),
+									...(query.from !== undefined && { start_time: query.from }),
+									...(query.to !== undefined && { end_time: query.to }),
+								}
+							: { [filters[query.facet]]: query.id }
 				const ids = new Set<number>()
 				for (let offset = 0; offset < 100000; offset += 1000) {
 					fresh()

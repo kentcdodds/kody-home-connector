@@ -56,12 +56,23 @@ test('large index preserves positions across restart and insertions, intersects 
 		)
 	try {
 		const t = performance.now()
+		const cpu = process.cpuUsage()
+		const index = await store.begin(team, async () => api)
+		expect(await run('start')).toEqual({ pending: true })
+		await index.refresh()
+		const indexed = performance.now()
+		const used = process.cpuUsage(cpu)
+		const memory = process.memoryUsage()
+		const reads = calls
 		const start = await run('start')
 		const built = performance.now()
 		expect(start.people).toHaveLength(1)
 		expect(start.people[0].count).toBe(12500)
 		expect(start.places[0].name).toBe('Hills')
-		expect(calls).toBe(50)
+		expect(calls).toBe(reads)
+		const suggestAt = performance.now()
+		await run('suggest', { text: 'fix' })
+		const suggested = performance.now()
 		const result = await run('open', { person: start.people[0].id })
 		const opened = performance.now()
 		expect(result.count).toBe(12500)
@@ -70,8 +81,14 @@ test('large index preserves positions across restart and insertions, intersects 
 		console.info(
 			'50k synthetic ms',
 			JSON.stringify({
-				build: built - t,
-				open: opened - built,
+				build: indexed - t,
+				start: built - indexed,
+				cpuMs: (used.user + used.system) / 1000,
+				rssMiB: memory.rss / 2 ** 20,
+				heapMiB: memory.heapUsed / 2 ** 20,
+				reads,
+				suggest: suggested - suggestAt,
+				open: opened - suggested,
 				first18: loaded - opened,
 			}),
 		)
@@ -88,7 +105,8 @@ test('large index preserves positions across restart and insertions, intersects 
 		expect(
 			(await run('suggest', { text: 'fix' })).suggestions[0].filter.person,
 		).toBe(start.people[0].id)
-		expect(calls).toBe(50)
+		expect(calls).toBe(reads)
+		await store.stop()
 		store = resultStore(path, 'synthetic')
 		count++
 		expect(
