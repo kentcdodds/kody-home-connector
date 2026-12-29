@@ -125,6 +125,12 @@ test.skipIf(
 				(await request(first, '/place', { 'x-position': '1234' })).status,
 			).toBe(200)
 			expect((await (await request(second, '/item')).json()).at).toBe(1234)
+			const listing = await shelf.grant({ active: [a, b], query: '' })
+			expect(!!listing.books?.[0]?.image).toBe(true)
+			expect(!!listing.books?.[0]?.resumeChapter).toBe(true)
+			expect(!!(await shelf.grant({ active: [a, b], id })).book?.image).toBe(
+				true,
+			)
 			shelf.close()
 			shelf = bookshelf(root, data, secret)
 			await shelf.start()

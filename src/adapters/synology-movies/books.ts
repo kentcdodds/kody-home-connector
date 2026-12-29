@@ -129,39 +129,44 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		)
 		if (art)
 			try {
-				const result = await run(
-					'ffmpeg',
-					[
-						'-nostdin',
-						'-loglevel',
-						'error',
-						'-threads',
-						'1',
-						'-protocol_whitelist',
-						'file',
-						'-f',
-						file.toLowerCase().endsWith('.mp3') ? 'mp3' : 'mov',
-						'-i',
-						path,
-						'-map',
-						'0:' + art.index,
-						'-frames:v',
-						'1',
-						'-vf',
-						'scale=720:720:force_original_aspect_ratio=decrease',
-						'-threads',
-						'1',
-						'-f',
-						'image2pipe',
-						'-vcodec',
-						'mjpeg',
-						'-',
-					],
-					{ ...options, encoding: 'buffer' },
-				)
+				const resize = (edge: number) =>
+					run(
+						'ffmpeg',
+						[
+							'-nostdin',
+							'-loglevel',
+							'error',
+							'-threads',
+							'1',
+							'-protocol_whitelist',
+							'file',
+							'-f',
+							file.toLowerCase().endsWith('.mp3') ? 'mp3' : 'mov',
+							'-i',
+							path,
+							'-map',
+							'0:' + art.index,
+							'-frames:v',
+							'1',
+							'-vf',
+							`scale=${edge}:${edge}:force_original_aspect_ratio=decrease`,
+							'-threads',
+							'1',
+							'-f',
+							'image2pipe',
+							'-vcodec',
+							'mjpeg',
+							'-',
+						],
+						{ ...options, encoding: 'buffer' },
+					)
+				const result = await resize(720)
 				if (result.stdout.length) {
 					await save(id, result.stdout.toString('base64'))
 					cover = true
+					const small = await resize(144)
+					if (small.stdout.length && small.stdout.length <= 18000)
+						await save(id + '.thumb', small.stdout.toString('base64'))
 				}
 			} catch {
 				/* A damaged jacket must not exclude the audio. */
@@ -208,7 +213,9 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 						constants.O_RDONLY | constants.O_NOFOLLOW,
 					)
 					const info = await handle.stat().finally(() => handle.close())
-					const stamp = hash([info.ino, info.size, info.mtimeMs].join(':'))
+					const stamp = hash(
+						['v2', info.ino, info.size, info.mtimeMs].join(':'),
+					)
 					if (entries.get(id)?.stamp === stamp) continue
 					const row = await probe(file, id, stamp, info.size)
 					entries.set(id, row)
@@ -223,6 +230,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 					entries.delete(id)
 					dirty++
 					await rm(join(dir, id), { force: true })
+					await rm(join(dir, id + '.thumb'), { force: true })
 				}
 			if (dirty) await save('index', [...entries.values()])
 		} finally {
@@ -258,7 +266,27 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 	}
 	function view(e: Entry, full = false) {
 		const { file: _file, chapters, ...summary } = e
-		return { ...summary, ...(full ? { chapters } : {}), ...places[e.id] }
+		const at = places[e.id]?.at
+		const chapter = at ? chapters.findLastIndex((ch) => ch.start <= at) : -1
+		const resumeChapter =
+			chapter < 0
+				? undefined
+				: chapters[chapter]?.title || 'Chapter ' + (chapter + 1)
+		return {
+			...summary,
+			resumeChapter,
+			...(full ? { chapters } : {}),
+			...places[e.id],
+		}
+	}
+	async function remoteView(e: Entry, full = false) {
+		let image = ''
+		if (e.cover) {
+			if (full) image = await load<string>(e.id, '').catch(() => '')
+			if (!image || image.length > 245000)
+				image = await load<string>(e.id + '.thumb', '').catch(() => '')
+		}
+		return { ...view(e, full), image }
 	}
 	async function grant(input: {
 		active: string[]
@@ -282,7 +310,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 		if (input.device) return { key: devices[input.device] }
 		if (input.id) {
 			const row = entries.get(input.id)
-			return { book: row ? view(row, true) : null }
+			return { book: row ? await remoteView(row, true) : null }
 		}
 		if (typeof input.query === 'string') {
 			const query = input.query.toLowerCase()
@@ -299,7 +327,9 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 				)
 			const at = input.offset ?? 0
 			return {
-				books: found.slice(at, at + 64).map((e) => view(e)),
+				books: await Promise.all(
+					found.slice(at, at + 16).map((e) => remoteView(e)),
+				),
 				total: found.length,
 			}
 		}
@@ -366,7 +396,7 @@ export function bookshelf(root: string, dir: string, sharedSecret: string) {
 			const info = await f.stat()
 			if (
 				!info.isFile() ||
-				hash([info.ino, info.size, info.mtimeMs].join(':')) !== row.stamp
+				hash(['v2', info.ino, info.size, info.mtimeMs].join(':')) !== row.stamp
 			)
 				return empty(409)
 			const bytes = Buffer.alloc(end - start + 1)
