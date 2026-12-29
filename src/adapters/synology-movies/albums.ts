@@ -68,6 +68,14 @@ function fingerprint(source: string, p: PhotoRow) {
 	if (!positive(p.id) || !isStill(p.type) || !cache) return
 	return opaque('home.selection.v1.' + source, p.id, cache)
 }
+export type LookupTimes = {
+	queueMs: number
+	redeemMs: number
+	pairMs: number
+	searchMs: number
+	nativeMs: number
+	nativeCalls: number
+}
 export async function manage(
 	binding: Binding,
 	api: ReturnType<typeof albumApi>,
@@ -76,6 +84,7 @@ export async function manage(
 	persist: (journal: Journal) => Promise<void>,
 	recipient?: number,
 	results?: ReturnType<typeof resultStore>,
+	times?: LookupTimes,
 ) {
 	const { request: r, actor, until: granted } = grant.parse(raw)
 	// The issuer's clock may run ahead. Shorten a long grant rather than refuse it.
@@ -95,7 +104,9 @@ export async function manage(
 		if (r.action === 'status' || journal.receipts[receipt])
 			return journal.receipts[receipt] ?? { state: 'unknown' }
 		reason = 'pairing'
+		const pairedAt = performance.now()
 		const incoming = await api.albums(true)
+		if (times) times.pairMs = Math.round(performance.now() - pairedAt)
 		const frame = incoming.filter(
 			(a) => a.id === binding.album || a.passphrase === binding.share,
 		)
@@ -115,7 +126,20 @@ export async function manage(
 			const entry = r.album ? await results.get(r.album) : undefined
 			if ((entry?.album ?? r.album ?? team) === team) {
 				fresh()
+				const began = performance.now()
 				const index = await api.finder.index()
+				if (times) {
+					const matches = index.matches.bind(index)
+					index.matches = async (...args) => {
+						const start = performance.now()
+						times.nativeCalls++
+						try {
+							return await matches(...args)
+						} finally {
+							times.nativeMs += Math.round(performance.now() - start)
+						}
+					}
+				}
 				const result = await results.search(
 					r,
 					team,
@@ -127,6 +151,7 @@ export async function manage(
 					index,
 					fresh,
 				)
+				if (times) times.searchMs = Math.round(performance.now() - began)
 				fresh()
 				return result
 			}

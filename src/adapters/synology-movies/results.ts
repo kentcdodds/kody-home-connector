@@ -14,6 +14,7 @@ import { opaque } from './library.ts'
 import type { AlbumRow } from './album-api.ts'
 import {
 	sharedIndex,
+	normalize,
 	type API,
 	type Index,
 	type Entry,
@@ -54,8 +55,6 @@ type Snapshot = {
 	rows: [number, number, string, boolean][]
 }
 const virtual = (key: string) => /^f1ad0001[a-f0-9]{56}$/.test(key)
-const normalize = (s: string) =>
-	s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().trim()
 const named = (s: string) =>
 	label.safeParse(s).success &&
 	!/^(?:unknown|unnamed|person|face)(?:[ #_-]*\d+)?$/i.test(s)
@@ -169,7 +168,7 @@ export function resultStore(path: string, sharedSecret: string) {
 	}
 	async function load<T>(key: string): Promise<T | undefined> {
 		if (
-			!/^(?:(?:index-|progress-)?[a-f0-9]{64}|part-[a-f0-9]{64}-[0-9]+)$/.test(
+			!/^(?:(?:index-|progress-|places-)?[a-f0-9]{64}|part-[a-f0-9]{64}-[0-9]+)$/.test(
 				key,
 			)
 		)
@@ -565,7 +564,11 @@ export function resultStore(path: string, sharedSecret: string) {
 			}
 		} else {
 			for (const c of Object.values(select))
-				if (c.native) matches.push(await api.matches(c.native, fresh))
+				if (c.native?.facet === 'places' && view) {
+					const ids = view.place(c.native.id)
+					if (!ids) return pending
+					matches.push(ids)
+				} else if (c.native) matches.push(await api.matches(c.native, fresh))
 		}
 		if (rest && !row) matches.push(await api.matches({ text: rest }, fresh))
 		const pool = partial ? view.positions : data.entries

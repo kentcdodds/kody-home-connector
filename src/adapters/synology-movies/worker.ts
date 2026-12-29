@@ -1,6 +1,6 @@
 import { resultStore } from './results.ts'
 import { albumProbe } from './album-probe.ts'
-import { manage, type Journal } from './albums.ts'
+import { manage, type Journal, type LookupTimes } from './albums.ts'
 import { albumApi } from './album-api.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { networkInterfaces } from 'node:os'
@@ -21,6 +21,11 @@ import { defaultInterface, listen } from './tls.ts'
 
 const { path, sharedSecret } = workerData
 const results = resultStore(path, sharedSecret)
+let lastLookup: LookupTimes | undefined
+function indexStatus() {
+	const status = results.status()
+	return status ? { ...status, lastLookup } : null
+}
 let leases = 0
 const registrations = new Set<Promise<void>>()
 let probes = 0
@@ -73,6 +78,7 @@ async function save(next: State, job: Job) {
 	state = next
 }
 async function stop() {
+	lastLookup = undefined
 	await results.stop()
 	service = undefined
 	const old = listener
@@ -143,7 +149,12 @@ try {
 	/* Missing, unreadable or unavailable means disabled. */
 }
 
-async function command(action: string, args: Record<string, string>, job: Job) {
+async function command(
+	action: string,
+	args: Record<string, string>,
+	job: Job,
+	queueMs: number,
+) {
 	check(job)
 	if (action === 'disable') {
 		await stop()
@@ -159,7 +170,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			prepared: !!state,
 			bound: !!state?.binding,
 			enabled: !!listener,
-			...(state?.enabled && { index: results.status() ?? null }),
+			...(state?.enabled && { index: indexStatus() }),
 		}
 	if (action === 'prepare' && !state) {
 		const { privateKey } = await promisify(generateKeyPair)('rsa', {
@@ -244,7 +255,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			]),
 			share,
 		)
-		return { ...sample, index: results.status() ?? null }
+		return { ...sample, index: indexStatus() }
 	}
 	if (action === 'album_probe') {
 		const source = z.enum(['team', 'incoming']).parse(args.source)
@@ -262,6 +273,7 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		)
 	}
 	if (action === 'album' && state.authority && state.enabled) {
+		const started = performance.now()
 		const response = await fetch(state.authority, {
 			method: 'POST',
 			redirect: 'error',
@@ -272,14 +284,27 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 		const grant = await response.json()
 		check(job)
 		if (!results.status()) await beginIndex(state.binding)
-		const journal = structuredClone(
-			state.journal ?? { created: {}, receipts: {} },
-		)
-		const recipient = await readFile(path + '.recipient', 'utf8').then(
-			Number,
-			() => undefined,
-		)
-		return manage(
+		const lookup = grant?.request?.action === 'lookup'
+		const times = lookup
+			? {
+					queueMs,
+					redeemMs: Math.round(performance.now() - started),
+					pairMs: 0,
+					searchMs: 0,
+					nativeCalls: 0,
+					nativeMs: 0,
+				}
+			: undefined
+		const journal = lookup
+			? { created: {}, receipts: {} }
+			: structuredClone(state.journal ?? { created: {}, receipts: {} })
+		const recipient = lookup
+			? undefined
+			: await readFile(path + '.recipient', 'utf8').then(
+					Number,
+					() => undefined,
+				)
+		const result = await manage(
 			state.binding,
 			albumApi(state.binding, job.signal),
 			grant,
@@ -287,7 +312,10 @@ async function command(action: string, args: Record<string, string>, job: Job) {
 			async (next) => save({ ...state!, journal: structuredClone(next) }, job),
 			recipient,
 			results,
+			times,
 		)
+		if (times) lastLookup = times
+		return result
 	}
 	if (action === 'probe' || action === 'enable') {
 		const result = await library(
@@ -329,12 +357,18 @@ parentPort!.on('message', ({ id, action, args, deadline, cancel }) => {
 		() => controller.abort(),
 		Math.max(0, deadline - Date.now()),
 	)
+	const enqueued = performance.now()
 	const run = async () => {
 		try {
-			const value = await command(action, args, {
-				signal: controller.signal,
-				deadline,
-			})
+			const value = await command(
+				action,
+				args,
+				{
+					signal: controller.signal,
+					deadline,
+				},
+				Math.round(performance.now() - enqueued),
+			)
 			parentPort!.postMessage({ id, value })
 		} catch {
 			parentPort!.postMessage({ id })

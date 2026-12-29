@@ -449,6 +449,7 @@ export function finder(
 							to?: number
 					  },
 				fresh: () => void,
+				yieldPage?: () => Promise<void>,
 			) {
 				const key = 'text' in query ? 'keyword' : 'items'
 				const v = await version(key)
@@ -467,6 +468,7 @@ export function finder(
 							: { [filters[query.facet]]: query.id }
 				const ids = new Set<number>()
 				for (let offset = 0; offset < 100000; offset += 1000) {
+					await yieldPage?.()
 					fresh()
 					const rows = await page(key, v, offset, 1000, fields)
 					for (const r of rows) ids.add(id.parse(row.parse(r).id))
