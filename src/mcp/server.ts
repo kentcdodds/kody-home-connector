@@ -3864,6 +3864,8 @@ export function createHomeConnectorMcpServer(input: {
 				'Redeem one short-lived, single-action album grant with the paired authority.',
 			prepare: 'Create an encrypted setup key for a trusted Photos reader.',
 			public_key: 'Read the prepared public wrapping key.',
+			book_feed:
+				'Operator only. Set the audiobook RSS source using an encrypted setup envelope.',
 			bind: 'Accept an encrypted read-only Photos binding from the trusted reader.',
 			probe:
 				'Check exact ranges and decode a bounded local sample without returning media.',
@@ -3880,7 +3882,7 @@ export function createHomeConnectorMcpServer(input: {
 					...buildToolInputSchema(
 						action === 'album_probe'
 							? { source: z.enum(['team', 'incoming']) }
-							: action === 'bind'
+							: action === 'bind' || action === 'book_feed'
 								? { envelope: z.string().max(8192) }
 								: action === 'register' || action === 'album'
 									? { ticket: z.string().regex(/^hr1_[a-f0-9]{64}$/) }

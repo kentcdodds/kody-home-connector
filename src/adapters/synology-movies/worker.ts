@@ -235,7 +235,7 @@ async function command(
 				.export({ type: 'spki', format: 'der' })
 				.toString('base64'),
 		}
-	if (action === 'bind') {
+	if (action === 'bind' || action === 'book_feed') {
 		const [wrapped, iv, data, tag] = args
 			.envelope!.split('.')
 			.map((s) => Buffer.from(s, 'base64'))
@@ -245,6 +245,11 @@ async function command(
 		const payload = JSON.parse(
 			Buffer.concat([decipher.update(data!), decipher.final()]).toString(),
 		)
+		if (action === 'book_feed') {
+			if (!shelf || typeof payload?.url !== 'string') throw Error()
+			await shelf.setFeed(payload.url)
+			return { configured: true }
+		}
 		const binding = z
 			.object({
 				sid: z.string().regex(/^[A-Za-z0-9._~-]+$/),

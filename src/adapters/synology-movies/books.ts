@@ -1,3 +1,4 @@
+import { readSource, type Source } from './book-rss.ts'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, renameSync, watch, type FSWatcher } from 'node:fs'
 import { open, readdir, readFile, writeFile, mkdir, rm } from 'node:fs/promises'
@@ -19,15 +20,6 @@ type Entry = {
 	cover: boolean
 	chapters: { title: string; start: number }[]
 }
-type Feed = {
-	revision: number
-	ids: string[]
-	catalog?: string[]
-	unsupported?: string[]
-}
-type Access = { key?: string; enrolled?: boolean }
-type SavedAccess = { household?: Feed; devices: Record<string, Access> }
-type LegacyAccess = Record<string, { key?: string; feed?: Feed }>
 type Position = { at: number; updated: number }
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const run = promisify(execFile)
@@ -51,14 +43,33 @@ export function bookshelf(
 ) {
 	let entries = new Map<string, Entry>(),
 		places: Record<string, Position> = {},
-		devices: Record<string, Access> = {},
-		household: Feed | undefined
+		devices: Record<string, string> = {}
+	let feed: Source | undefined, permitted: Set<string> | undefined
 	const subscriptions = new Map<string, () => void>()
-	const feedFor = (device: string) =>
-		devices[device]?.enrolled ? household : undefined
 	const sessions = new Set<() => void>()
-	const allowed = (device: string, id: string) =>
-		feedFor(device)?.ids.includes(id) === true
+	const allowed = (id: string) => !permitted || permitted.has(id)
+	let refresh: Promise<void> | undefined,
+		retryAt = 0
+	async function update(address: string) {
+		const next = await readSource(address, feed)
+		if (!next || closed) throw Error('Feed unavailable')
+		if (JSON.stringify(next) === JSON.stringify(feed)) return
+		await save('source', next)
+		const changed = next.revision !== feed?.revision
+		feed = next
+		if (changed) {
+			permitted = new Set(next.ids)
+			for (const notify of sessions) notify()
+		}
+	}
+	async function setFeed(address: string) {
+		if (refresh) throw Error('Feed busy')
+		retryAt = Date.now() + 30000
+		refresh = update(address).finally(() => {
+			refresh = undefined
+		})
+		await refresh
+	}
 	let watcher: FSWatcher | undefined,
 		timer: NodeJS.Timeout | undefined,
 		closed = false,
@@ -276,43 +287,18 @@ export function bookshelf(
 	// Some mounts accept a watch but never report changes. Opening a catalog
 	// rechecks the folder, at most every 10 minutes while a watch is active.
 	function opened() {
+		if (feed && !refresh && Date.now() >= retryAt)
+			void setFeed(feed.url).catch(() => {})
+
 		// Reads never postpone a recheck that is already due.
 		if (timer || scanning) return
 		if (!watcher || Date.now() - scanned > 600000) schedule()
 	}
 	async function start() {
 		await mkdir(dir, { recursive: true, mode: 0o700 })
-		// Legacy bearers have no authority until the first versioned grant.
-		const saved = await load<SavedAccess | LegacyAccess>(
-			'access',
-			Object.fromEntries(
-				Object.entries(await load<Record<string, string>>('devices', {})).map(
-					([id, key]) => [id, { key }],
-				),
-			),
-		)
-		// Device IDs are hex, so the envelope cannot collide with a legacy key.
-		function isEnvelope(
-			value: SavedAccess | LegacyAccess,
-		): value is SavedAccess {
-			return 'devices' in value
-		}
-		if (isEnvelope(saved)) {
-			devices = saved.devices
-			household = saved.household
-		} else {
-			const legacy = saved
-			for (const { feed } of Object.values(legacy)) {
-				if (feed && feed.revision > (household?.revision ?? -1))
-					household = feed
-			}
-			for (const [id, { key, feed }] of Object.entries(legacy)) {
-				devices[id] = {
-					key,
-					enrolled: !!feed && feed.revision === household?.revision,
-				}
-			}
-		}
+		devices = await load('devices', {})
+		feed = await load<Source | undefined>('source', undefined)
+		if (feed) permitted = new Set(feed.ids)
 		places = await load('places', {})
 		entries = new Map(
 			(await load<Entry[]>('index', [])).map((row) => [row.id, row]),
@@ -361,56 +347,26 @@ export function bookshelf(
 	type Grant = {
 		active: string[]
 		device?: string
-		scope?: string
-		feed?: Feed
 		query?: string
 		id?: string
 		offset?: number
 		check?: string
 	}
-	// Serialize grants and position commits. Persist before making a revision visible.
+	// Serialize pairing changes and position commits.
 	async function reconcile(input: Grant) {
-		const { active, feed, device, scope } = input
+		const { active, device } = input
 		if (
 			!Array.isArray(active) ||
 			active.some((id) => !valid.test(id)) ||
-			(device && !active.includes(device)) ||
-			(scope && !active.includes(scope))
+			(device && !active.includes(device))
 		)
 			throw Error()
-		if (
-			feed &&
-			(!Number.isSafeInteger(feed.revision) ||
-				feed.revision < 0 ||
-				!Array.isArray(feed.ids) ||
-				[feed.ids, feed.catalog ?? [], feed.unsupported ?? []].some(
-					(list) =>
-						!Array.isArray(list) ||
-						list.some((id) => typeof id !== 'string' || !valid.test(id)),
-				))
+		const next = Object.fromEntries(
+			Object.entries(devices).filter(([id]) => active.includes(id)),
 		)
-			throw Error()
-		// Keep the high-water mark even when the last device is unpaired.
-		const accepted =
-			feed && feed.revision > (household?.revision ?? -1) ? feed : household
-		const next: Record<string, Access> = {}
-		for (const id of active) {
-			const prev = devices[id]
-			next[id] = {
-				key:
-					prev?.key ??
-					(device === id ? randomBytes(32).toString('hex') : undefined),
-				// Equal revisions can enroll a device only in the saved snapshot.
-				enrolled:
-					prev?.enrolled || (!!feed && feed.revision === accepted?.revision),
-			}
-		}
-		if (
-			accepted !== household ||
-			JSON.stringify(next) !== JSON.stringify(devices)
-		) {
-			await save('access', { household: accepted, devices: next })
-			household = accepted
+		if (device) next[device] ??= randomBytes(32).toString('hex')
+		if (JSON.stringify(next) !== JSON.stringify(devices)) {
+			await save('devices', next)
 			devices = next
 			for (const changed of sessions) changed()
 		}
@@ -419,31 +375,20 @@ export function bookshelf(
 		const commit = writes.then(() => reconcile(input))
 		writes = commit.catch(() => {})
 		await commit
-		const scope = input.scope
-		if (input.device) return { key: devices[input.device]?.key }
-		if (!scope) return { ok: true }
-		const feed = feedFor(scope)
-		const revision = feed?.revision ?? -1
-		const ids = new Set(feed?.ids)
-		const catalog = new Set(feed?.catalog ?? ids)
-		const missing = [
-			...(feed?.unsupported ?? []),
-			...[...catalog].filter((id) => !entries.has(id)),
-		]
-		const unlinked = [...entries.keys()].filter((id) => !catalog.has(id))
+		if (input.device) return { key: devices[input.device] }
+		const snapshot = permitted
 		const verify = () => {
-			if (feedFor(scope) !== feed) throw Error()
+			if (snapshot !== permitted) throw Error()
 		}
 		if (input.check)
 			return {
-				revision,
-				allowed: ids.has(input.check) && entries.has(input.check),
+				allowed: allowed(input.check) && entries.has(input.check),
 			}
 		if (input.id) {
 			const row = entries.get(input.id)
-			const book = row && ids.has(row.id) ? await remoteView(row, true) : null
+			const book = row && allowed(row.id) ? await remoteView(row, true) : null
 			verify()
-			return { revision, book }
+			return { book }
 		}
 		if (typeof input.query === 'string') {
 			opened()
@@ -451,22 +396,18 @@ export function bookshelf(
 			const found = [...entries.values()]
 				.filter(
 					(e) =>
-						ids.has(e.id) &&
+						allowed(e.id) &&
 						(e.title + ' ' + e.author + ' ' + e.series)
 							.toLowerCase()
 							.includes(query),
 				)
-				.sort(
-					(a, b) =>
-						(places[b.id]?.updated ?? 0) - (places[a.id]?.updated ?? 0) ||
-						a.title.localeCompare(b.title),
-				)
+				.sort((a, b) => a.title.localeCompare(b.title))
 			const at = input.offset ?? 0
 			const books = await Promise.all(
 				found.slice(at, at + 16).map((e) => remoteView(e)),
 			)
 			verify()
-			return { revision, missing, unlinked, books, total: found.length }
+			return { books, total: found.length }
 		}
 		return { ok: true }
 	}
@@ -475,19 +416,18 @@ export function bookshelf(
 		const key = req.headers
 			.get('authorization')
 			?.match(/^Bearer ([0-9a-f]{64})$/)?.[1]
-		const device =
-			key && Object.keys(devices).find((id) => devices[id]?.key === key)
+		const device = key && Object.keys(devices).find((id) => devices[id] === key)
 		if (!device) return empty(403)
 		if (closed || req.signal.aborted) return empty(503)
-		const current = () => !closed && devices[device]?.key === key
-		const feed = feedFor(device)
+		const current = () => !closed && devices[device] === key
+
 		const path = new URL(req.url).pathname
 		if (path === '/books/events' && req.method === 'GET') {
 			const previous = subscriptions.get(device)
 			if (!previous && subscriptions.size >= 12) return empty(503)
 			previous?.()
 			const encoder = new TextEncoder()
-			// -1 means no grant. Older clients already ignore revisions below -1.
+			// Negative revisions are ignored by clients.
 			const heartbeat = encoder.encode('{"revision":-2,"ids":[]}\n')
 			let revision: number | undefined
 			let output: ReadableStreamDefaultController<Uint8Array>
@@ -516,13 +456,16 @@ export function bookshelf(
 			}
 			function changed() {
 				if (!current()) return finish()
-				const snapshot = feedFor(device!)
-				const next = snapshot?.revision ?? -1
+				const snapshot = feed
+				const next = snapshot?.revision ?? 0
 				if (next === revision) return
 				revision = next
 				output.enqueue(
 					encoder.encode(
-						JSON.stringify({ revision, ids: snapshot?.ids ?? [] }) + '\n',
+						JSON.stringify({
+							revision,
+							ids: snapshot?.ids ?? [...entries.keys()],
+						}) + '\n',
 					),
 				)
 			}
@@ -540,16 +483,16 @@ export function bookshelf(
 		if (path === '/books' && req.method === 'GET') {
 			opened()
 			return json({
-				revision: feed?.revision ?? -1,
+				revision: feed?.revision ?? 0,
 				books: [...entries.values()]
-					.filter((e) => allowed(device, e.id))
+					.filter((e) => allowed(e.id))
 					.map((e) => view(e)),
 				indexing: scanning,
 			})
 		}
 		const row = entries.get(req.headers.get('x-book') ?? '')
-		if (!row || !allowed(device, row.id)) return empty(404)
-		const live = () => current() && allowed(device, row.id)
+		if (!row || !allowed(row.id)) return empty(404)
+		const live = () => current() && allowed(row.id)
 		if (abort) {
 			const changed = () => {
 				if (!live()) abort()
@@ -630,6 +573,7 @@ export function bookshelf(
 	}
 	return {
 		start,
+		setFeed,
 		scan,
 		grant,
 		request,
