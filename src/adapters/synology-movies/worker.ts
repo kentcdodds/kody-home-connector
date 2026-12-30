@@ -148,8 +148,8 @@ async function start(job?: Job, enable = false) {
 		9443,
 		job?.signal,
 		state.tls,
-		async (req) =>
-			shelf ? shelf.request(req) : new Response(null, { status: 503 }),
+		async (req, abort) =>
+			shelf ? shelf.request(req, abort) : new Response(null, { status: 503 }),
 	)
 	if (workerData.booksRoot) {
 		const current = listener

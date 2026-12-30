@@ -60,12 +60,12 @@ export async function listen(
 	port = 9443,
 	signal?: AbortSignal,
 	saved?: Awaited<ReturnType<typeof identity>>,
-	books?: (req: Request) => Promise<Response>,
+	books?: (req: Request, abort: () => void) => Promise<Response>,
 ) {
 	const { key, cert, pin } = saved ?? (await identity(host, signal))
 	signal?.throwIfAborted()
 	// Separate limits, so photo preloading cannot refuse a playing movie.
-	const active = { photo: 0, movie: 0, book: 0 }
+	const active = { events: 0, photo: 0, movie: 0, book: 0 }
 	const server = createServer(
 		{
 			key,
@@ -78,7 +78,13 @@ export async function listen(
 		},
 		async (req, res) => {
 			const book = books && req.url?.startsWith('/books')
-			const kind = book ? 'book' : req.url === '/photo' ? 'photo' : 'movie'
+			const kind = book
+				? req.url === '/books/events'
+					? 'events'
+					: 'book'
+				: req.url === '/photo'
+					? 'photo'
+					: 'movie'
 			if (
 				active[kind] >= 12 ||
 				((book || req.url === '/photo') &&
@@ -103,14 +109,35 @@ export async function listen(
 			}
 			active[kind]++
 			try {
-				const response = await (book ? books! : serve.request)(
+				const controller = new AbortController()
+				res.on('close', () => controller.abort())
+				const response = await (
+					book
+						? (request: Request) => books!(request, () => res.destroy())
+						: serve.request
+				)(
 					new Request('https://localhost' + req.url, {
+						signal: controller.signal,
 						method: req.method,
 						headers: req.headers as Record<string, string>,
 					}),
 				)
 				res.writeHead(response.status, Object.fromEntries(response.headers))
-				res.end(Buffer.from(await response.arrayBuffer()))
+				if (kind === 'events' && response.body) {
+					res.setTimeout(0)
+					const reader = response.body.getReader()
+					try {
+						while (!res.destroyed) {
+							const packet = await reader.read()
+							if (packet.done) break
+							if (!res.write(packet.value))
+								await once(res, 'drain', { signal: controller.signal })
+						}
+					} finally {
+						await reader.cancel()
+					}
+					res.end()
+				} else res.end(Buffer.from(await response.arrayBuffer()))
 			} catch {
 				res.destroy()
 			} finally {

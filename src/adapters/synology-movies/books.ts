@@ -19,6 +19,13 @@ type Entry = {
 	cover: boolean
 	chapters: { title: string; start: number }[]
 }
+type Feed = {
+	revision: number
+	ids: string[]
+	catalog?: string[]
+	unsupported?: string[]
+}
+type Access = { key?: string; feed?: Feed }
 type Position = { at: number; updated: number }
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const run = promisify(execFile)
@@ -42,7 +49,10 @@ export function bookshelf(
 ) {
 	let entries = new Map<string, Entry>(),
 		places: Record<string, Position> = {},
-		devices: Record<string, string> = {}
+		devices: Record<string, Access> = {}
+	const sessions = new Set<() => void>()
+	const allowed = (device: string, id: string) =>
+		devices[device]?.feed?.ids.includes(id) === true
 	let watcher: FSWatcher | undefined,
 		timer: NodeJS.Timeout | undefined,
 		closed = false,
@@ -266,7 +276,15 @@ export function bookshelf(
 	}
 	async function start() {
 		await mkdir(dir, { recursive: true, mode: 0o700 })
-		devices = await load('devices', {})
+		// Legacy bearers have no authority until the first versioned grant.
+		devices = await load(
+			'access',
+			Object.fromEntries(
+				Object.entries(await load<Record<string, string>>('devices', {})).map(
+					([id, key]) => [id, { key }],
+				),
+			),
+		)
 		places = await load('places', {})
 		entries = new Map(
 			(await load<Entry[]>('index', [])).map((row) => [row.id, row]),
@@ -312,38 +330,96 @@ export function bookshelf(
 		}
 		return { ...view(e, full), image }
 	}
-	async function grant(input: {
+	type Grant = {
 		active: string[]
 		device?: string
+		scope?: string
+		feed?: Feed
 		query?: string
 		id?: string
 		offset?: number
-	}) {
-		const next = Object.fromEntries(
-			Object.entries(devices).filter(([id]) => input.active.includes(id)),
+		check?: string
+	}
+	// Serialize grants and position commits. Persist before making a revision visible.
+	async function reconcile(input: Grant) {
+		const { active, feed, device, scope } = input
+		if (
+			!Array.isArray(active) ||
+			active.some((id) => !valid.test(id)) ||
+			(device && !active.includes(device)) ||
+			(scope && !active.includes(scope))
 		)
-		if (input.device) {
-			if (!valid.test(input.device) || !input.active.includes(input.device))
-				throw Error()
-			next[input.device] ??= randomBytes(32).toString('hex')
+			throw Error()
+		if (
+			feed &&
+			(!Number.isSafeInteger(feed.revision) ||
+				feed.revision < 0 ||
+				!Array.isArray(feed.ids) ||
+				[feed.ids, feed.catalog ?? [], feed.unsupported ?? []].some(
+					(list) =>
+						!Array.isArray(list) ||
+						list.some((id) => typeof id !== 'string' || !valid.test(id)),
+				))
+		)
+			throw Error()
+		const next: Record<string, Access> = {}
+		for (const id of active) {
+			const prev = devices[id]
+			const accepted =
+				feed && feed.revision > (prev?.feed?.revision ?? -1) ? feed : prev?.feed
+			next[id] = {
+				key:
+					prev?.key ??
+					(device === id ? randomBytes(32).toString('hex') : undefined),
+				feed: accepted,
+			}
 		}
 		if (JSON.stringify(next) !== JSON.stringify(devices)) {
-			await save('devices', next)
+			await save('access', next)
 			devices = next
+			for (const changed of sessions) changed()
 		}
-		if (input.device) return { key: devices[input.device] }
+	}
+	async function grant(input: Grant) {
+		const commit = writes.then(() => reconcile(input))
+		writes = commit.catch(() => {})
+		await commit
+		const scope = input.scope
+		if (input.device) return { key: devices[input.device]?.key }
+		if (!scope) return { ok: true }
+		const feed = devices[scope]?.feed
+		const revision = feed?.revision ?? -1
+		const ids = new Set(feed?.ids)
+		const catalog = new Set(feed?.catalog ?? ids)
+		const missing = [
+			...(feed?.unsupported ?? []),
+			...[...catalog].filter((id) => !entries.has(id)),
+		]
+		const unlinked = [...entries.keys()].filter((id) => !catalog.has(id))
+		const verify = () => {
+			if (devices[scope]?.feed !== feed) throw Error()
+		}
+		if (input.check)
+			return {
+				revision,
+				allowed: ids.has(input.check) && entries.has(input.check),
+			}
 		if (input.id) {
 			const row = entries.get(input.id)
-			return { book: row ? await remoteView(row, true) : null }
+			const book = row && ids.has(row.id) ? await remoteView(row, true) : null
+			verify()
+			return { revision, book }
 		}
 		if (typeof input.query === 'string') {
 			opened()
 			const query = input.query.toLowerCase()
 			const found = [...entries.values()]
-				.filter((e) =>
-					(e.title + ' ' + e.author + ' ' + e.series)
-						.toLowerCase()
-						.includes(query),
+				.filter(
+					(e) =>
+						ids.has(e.id) &&
+						(e.title + ' ' + e.author + ' ' + e.series)
+							.toLowerCase()
+							.includes(query),
 				)
 				.sort(
 					(a, b) =>
@@ -351,37 +427,84 @@ export function bookshelf(
 						a.title.localeCompare(b.title),
 				)
 			const at = input.offset ?? 0
-			return {
-				books: await Promise.all(
-					found.slice(at, at + 16).map((e) => remoteView(e)),
-				),
-				total: found.length,
-			}
+			const books = await Promise.all(
+				found.slice(at, at + 16).map((e) => remoteView(e)),
+			)
+			verify()
+			return { revision, missing, unlinked, books, total: found.length }
 		}
 		return { ok: true }
 	}
 	let writes = Promise.resolve()
-	async function request(req: Request) {
+	async function request(req: Request, abort?: () => void) {
 		const key = req.headers
 			.get('authorization')
 			?.match(/^Bearer ([0-9a-f]{64})$/)?.[1]
-		if (!key || !Object.values(devices).includes(key)) return empty(403)
+		const device =
+			key && Object.keys(devices).find((id) => devices[id]?.key === key)
+		if (!device) return empty(403)
+		const current = () => !closed && devices[device]?.key === key
+		const feed = devices[device]?.feed
 		const path = new URL(req.url).pathname
+		if (path === '/books/events' && req.method === 'GET') {
+			let revision = -2
+			const stream = new TransformStream<Uint8Array, Uint8Array>()
+			const writer = stream.writable.getWriter()
+			const finish = () => {
+				sessions.delete(changed)
+				void writer.close().catch(() => {})
+			}
+			function changed() {
+				if (!current()) return finish()
+				const next = devices[device!]?.feed?.revision ?? -1
+				if (next === revision) return
+				revision = next
+				void writer
+					.write(
+						new TextEncoder().encode(
+							JSON.stringify({
+								revision: next,
+								ids: devices[device!]?.feed?.ids ?? [],
+							}) + '\n',
+						),
+					)
+					.catch(finish)
+			}
+			sessions.add(changed)
+			req.signal.addEventListener('abort', finish, { once: true })
+			changed()
+			return new Response(stream.readable, {
+				headers: { ...headers, 'Content-Type': 'application/x-ndjson' },
+			})
+		}
 		if (path === '/books' && req.method === 'GET') {
 			opened()
 			return json({
-				books: [...entries.values()].map((e) => view(e)),
+				revision: feed?.revision ?? -1,
+				books: [...entries.values()]
+					.filter((e) => allowed(device, e.id))
+					.map((e) => view(e)),
 				indexing: scanning,
 			})
 		}
 		const row = entries.get(req.headers.get('x-book') ?? '')
-		if (!row) return empty(404)
+		if (!row || !allowed(device, row.id)) return empty(404)
+		const live = () => current() && allowed(device, row.id)
+		if (abort) {
+			const changed = () => {
+				if (!live()) abort()
+			}
+			sessions.add(changed)
+			req.signal.addEventListener('abort', () => sessions.delete(changed), {
+				once: true,
+			})
+		}
 		if (req.method === 'POST' && path === '/books/place') {
 			const at = Number(req.headers.get('x-position') ?? -1)
 			if (!Number.isSafeInteger(at) || at < 0 || at > row.duration)
 				return empty(400)
 			const commit = writes.then(async () => {
-				if (!Object.values(devices).includes(key)) throw Error()
+				if (!live()) throw Error()
 				const next = { ...places, [row.id]: { at, updated: Date.now() } }
 				await save('places', next)
 				places = next
@@ -394,6 +517,7 @@ export function bookshelf(
 		if (path === '/books/item') return json(view(row, true))
 		if (path === '/books/cover' && row.cover) {
 			const art = await load(row.id, '')
+			if (!live()) return empty(404)
 			return art
 				? new Response(Buffer.from(art, 'base64'), {
 						headers: { ...headers, 'Content-Type': 'image/jpeg' },
@@ -429,6 +553,7 @@ export function bookshelf(
 				(await f.read(bytes, 0, bytes.length, start)).bytesRead !== bytes.length
 			)
 				return empty(503)
+			if (!live()) return empty(404)
 			return new Response(bytes, {
 				status: 206,
 				headers: {
@@ -450,6 +575,7 @@ export function bookshelf(
 		request,
 		close() {
 			closed = true
+			for (const changed of sessions) changed()
 			watcher?.close()
 			clearTimeout(timer)
 		},
