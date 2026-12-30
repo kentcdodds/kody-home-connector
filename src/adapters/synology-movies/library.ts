@@ -198,14 +198,17 @@ export function library(
 		return {
 			team,
 			passphrase: share?.passphrase ?? '',
+			count: share?.item_count,
 			own: share && own.get(share),
 		}
 	}
+	type Selections = Map<string, ReturnType<typeof select>>
 	async function items(
 		album: string,
 		offset: number,
 		limit: number,
 		still: boolean,
+		selections?: Selections,
 	) {
 		const found =
 			snapshot && album.startsWith('f1ad0001')
@@ -217,10 +220,12 @@ export function library(
 			offset = selected[0]
 			limit = 1
 		}
-		const { team, passphrase, own } = await select(
-			found?.album ?? album,
-			offset,
-		)
+		const source = found?.album ?? album
+		const permission =
+			selections?.get(source) ?? select(source, selections ? 0 : offset)
+		selections?.set(source, permission)
+		const { team, passphrase, own, count: length } = await permission
+		if (length !== undefined && offset >= length) throw new PastEnd()
 		if (found && team) {
 			const { count } = await query(
 				'SYNO.FotoTeam.Browse.Item',
@@ -238,11 +243,13 @@ export function library(
 			{
 				limit: String(limit),
 				offset: String(offset),
-				additional: still
-					? team
-						? '["thumbnail"]'
-						: '["thumbnail","address","gps"]'
-					: '["thumbnail","video_meta","video_convert"]',
+				additional: selections
+					? '["thumbnail"]'
+					: still
+						? team
+							? '["thumbnail"]'
+							: '["thumbnail","address","gps"]'
+						: '["thumbnail","video_meta","video_convert"]',
 				...(team
 					? { sort_by: '"takentime"', sort_direction: '"desc"' }
 					: own
@@ -269,11 +276,18 @@ export function library(
 			]
 		return [{ space: 'SYNO.Foto', scope: { passphrase: from.passphrase } }]
 	}
-	async function photo(album: string, offset: number, videoStill = false) {
-		const found = await items(album, offset, 1, true).catch((error) => {
-			if (error instanceof PastEnd) return null
-			throw error
-		})
+	async function render(
+		album: string,
+		offset: number,
+		videoStill = false,
+		selections?: Selections,
+	) {
+		const found = await items(album, offset, 1, true, selections).catch(
+			(error) => {
+				if (error instanceof PastEnd) return null
+				throw error
+			},
+		)
 		const item = found?.items[0]
 		if (!found || !item) return null
 		const { team } = found
@@ -281,7 +295,9 @@ export function library(
 		if (
 			!(
 				isStill(item.type) ||
-				(videoStill && item.type === 'video' && thumb?.xl === 'ready')
+				(videoStill &&
+					item.type === 'video' &&
+					(selections || thumb?.xl === 'ready'))
 			) ||
 			!thumb ||
 			!Number.isSafeInteger(thumb.unit_id) ||
@@ -289,7 +305,7 @@ export function library(
 			typeof thumb.cache_key !== 'string' ||
 			!thumb.cache_key ||
 			thumb.cache_key.length > 512 ||
-			(thumb.xl !== 'ready' && thumb.m !== 'ready')
+			((selections ? thumb.sm : thumb.xl) !== 'ready' && thumb.m !== 'ready')
 		)
 			return null
 		async function picture({ space, scope }: Scope) {
@@ -307,7 +323,13 @@ export function library(
 					version: '2',
 					id: String(thumb!.unit_id),
 					type: 'unit',
-					size: thumb!.xl === 'ready' ? 'xl' : 'm',
+					size: selections
+						? thumb!.sm === 'ready'
+							? 'sm'
+							: 'm'
+						: thumb!.xl === 'ready'
+							? 'xl'
+							: 'm',
 					cache_key: thumb!.cache_key,
 					...scope,
 				}).toString(),
@@ -338,10 +360,15 @@ export function library(
 		let length = 0
 		for await (const chunk of chunksOf(body)) {
 			length += chunk.length
-			if (length > 6000000) throw Error()
+			if (length > (selections ? 262144 : 6000000)) throw Error()
 			chunks.push(Buffer.from(chunk))
 		}
-		const bytes = clean(Buffer.concat(chunks))
+		const bytes = clean(Buffer.concat(chunks), selections ? 640 : 2560)
+		if (selections)
+			return {
+				bytes,
+				key: opaque('thumbnail.v1', thumb.unit_id, thumb.cache_key),
+			}
 		const time = typeof item.time === 'number' ? item.time * 1000 : NaN
 		const date =
 			time > -2208988800000 && time <= now() + 86400000 && time !== 0
@@ -514,7 +541,22 @@ export function library(
 		}
 		throw Error()
 	}
-	return { resolve, probe, photo }
+	async function photo(album: string, offset: number, videoStill = false) {
+		const result = await render(album, offset, videoStill)
+		return result && result.headers
+			? { bytes: result.bytes, headers: result.headers }
+			: null
+	}
+	function thumbnails() {
+		const selections: Selections = new Map()
+		return async (album: string, offset: number) => {
+			const result = await render(album, offset, true, selections)
+			return result && result.key
+				? { bytes: result.bytes, key: result.key }
+				: null
+		}
+	}
+	return { resolve, probe, photo, thumbnails }
 }
 export async function decode(bytes: Buffer, signal?: AbortSignal) {
 	signal?.throwIfAborted()

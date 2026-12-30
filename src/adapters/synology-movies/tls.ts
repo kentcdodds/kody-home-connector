@@ -60,12 +60,13 @@ export async function listen(
 	port = 9443,
 	signal?: AbortSignal,
 	saved?: Awaited<ReturnType<typeof identity>>,
-	books?: (req: Request) => Promise<Response>,
+	books?: (req: Request, abort: () => void) => Promise<Response>,
+	thumbnails?: (req: Request) => Promise<Response>,
 ) {
 	const { key, cert, pin } = saved ?? (await identity(host, signal))
 	signal?.throwIfAborted()
 	// Separate limits, so photo preloading cannot refuse a playing movie.
-	const active = { photo: 0, movie: 0, book: 0 }
+	const active = { events: 0, photo: 0, movie: 0, book: 0, thumbnails: 0 }
 	const server = createServer(
 		{
 			key,
@@ -78,10 +79,20 @@ export async function listen(
 		},
 		async (req, res) => {
 			const book = books && req.url?.startsWith('/books')
-			const kind = book ? 'book' : req.url === '/photo' ? 'photo' : 'movie'
+			const covers = thumbnails && req.url === '/thumbnails'
+			const kind = covers
+				? 'thumbnails'
+				: book
+					? req.url === '/books/events'
+						? 'events'
+						: 'book'
+					: req.url === '/photo'
+						? 'photo'
+						: 'movie'
 			if (
-				active[kind] >= 12 ||
-				((book || req.url === '/photo') &&
+				// Limit event streams by authenticated device so reconnects can replace a full slot.
+				(kind !== 'events' && active[kind] >= 12) ||
+				((book || covers || req.url === '/photo') &&
 					host !== '127.0.0.1' &&
 					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
 						req.socket.remoteAddress ?? '',
@@ -94,7 +105,7 @@ export async function listen(
 							(req.method === 'POST' && req.url === '/books/place'))) ||
 					((req.url === '/open' || req.url === '/renew') &&
 						req.method === 'POST') ||
-					((req.url === '/range' || req.url === '/photo') &&
+					((covers || req.url === '/range' || req.url === '/photo') &&
 						req.method === 'GET')
 				)
 			) {
@@ -103,14 +114,44 @@ export async function listen(
 			}
 			active[kind]++
 			try {
-				const response = await (book ? books! : serve.request)(
+				const controller = new AbortController()
+				res.once('close', () => controller.abort())
+				if (res.destroyed || res.closed || req.socket.destroyed) return
+				const response = await (
+					covers
+						? thumbnails!
+						: book
+							? (request: Request) => books!(request, () => res.destroy())
+							: serve.request
+				)(
 					new Request('https://localhost' + req.url, {
+						signal: controller.signal,
 						method: req.method,
 						headers: req.headers as Record<string, string>,
 					}),
 				)
+				if (controller.signal.aborted || res.destroyed || res.closed) {
+					controller.abort()
+					await response.body?.cancel()
+					return
+				}
 				res.writeHead(response.status, Object.fromEntries(response.headers))
-				res.end(Buffer.from(await response.arrayBuffer()))
+				if (kind === 'events' && response.body) {
+					req.socket.setKeepAlive(true, 10000)
+					res.setTimeout(45000)
+					const reader = response.body.getReader()
+					try {
+						while (!res.destroyed) {
+							const packet = await reader.read()
+							if (packet.done) break
+							if (!res.write(packet.value))
+								await once(res, 'drain', { signal: controller.signal })
+						}
+					} finally {
+						await reader.cancel()
+					}
+					res.end()
+				} else res.end(Buffer.from(await response.arrayBuffer()))
 			} catch {
 				res.destroy()
 			} finally {

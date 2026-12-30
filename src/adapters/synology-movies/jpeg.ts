@@ -1,6 +1,6 @@
 // Copy only image coding segments, including multiple scans. Discard APPn
 // (EXIF, location, embedded thumbnails, XMP, ICC) and COM everywhere.
-export function clean(input: Uint8Array) {
+export function clean(input: Uint8Array, edge = 2560) {
 	const fail = () => {
 		throw new Error('Invalid preview')
 	}
@@ -36,7 +36,7 @@ export function clean(input: Uint8Array) {
 		if (marker === 192 || marker === 194) {
 			const h = input[at + 5] * 256 + input[at + 6],
 				w = input[at + 7] * 256 + input[at + 8]
-			if (frame || !w || !h || w > 2560 || h > 2560 || w * h > 5000000) fail()
+			if (frame || !w || !h || w > edge || h > edge || w * h > 5000000) fail()
 			frame = true
 		}
 		copy(end)

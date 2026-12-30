@@ -1,3 +1,4 @@
+import { readSource, type Source } from './book-rss.ts'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, renameSync, watch, type FSWatcher } from 'node:fs'
 import { open, readdir, readFile, writeFile, mkdir, rm } from 'node:fs/promises'
@@ -43,6 +44,32 @@ export function bookshelf(
 	let entries = new Map<string, Entry>(),
 		places: Record<string, Position> = {},
 		devices: Record<string, string> = {}
+	let feed: Source | undefined, permitted: Set<string> | undefined
+	const subscriptions = new Map<string, () => void>()
+	const sessions = new Set<() => void>()
+	const allowed = (id: string) => !permitted || permitted.has(id)
+	let refresh: Promise<void> | undefined,
+		retryAt = 0
+	async function update(address: string) {
+		const next = await readSource(address, feed)
+		if (!next || closed) throw Error('Feed unavailable')
+		if (JSON.stringify(next) === JSON.stringify(feed)) return
+		await save('source', next)
+		const changed = next.revision !== feed?.revision
+		feed = next
+		if (changed) {
+			permitted = new Set(next.ids)
+			for (const notify of sessions) notify()
+		}
+	}
+	async function setFeed(address: string) {
+		if (refresh) throw Error('Feed busy')
+		retryAt = Date.now() + 30000
+		refresh = update(address).finally(() => {
+			refresh = undefined
+		})
+		await refresh
+	}
 	let watcher: FSWatcher | undefined,
 		timer: NodeJS.Timeout | undefined,
 		closed = false,
@@ -260,6 +287,9 @@ export function bookshelf(
 	// Some mounts accept a watch but never report changes. Opening a catalog
 	// rechecks the folder, at most every 10 minutes while a watch is active.
 	function opened() {
+		if (feed && !refresh && Date.now() >= retryAt)
+			void setFeed(feed.url).catch(() => {})
+
 		// Reads never postpone a recheck that is already due.
 		if (timer || scanning) return
 		if (!watcher || Date.now() - scanned > 600000) schedule()
@@ -267,6 +297,8 @@ export function bookshelf(
 	async function start() {
 		await mkdir(dir, { recursive: true, mode: 0o700 })
 		devices = await load('devices', {})
+		feed = await load<Source | undefined>('source', undefined)
+		if (feed) permitted = new Set(feed.ids)
 		places = await load('places', {})
 		entries = new Map(
 			(await load<Entry[]>('index', [])).map((row) => [row.id, row]),
@@ -312,76 +344,170 @@ export function bookshelf(
 		}
 		return { ...view(e, full), image }
 	}
-	async function grant(input: {
+	type Grant = {
 		active: string[]
 		device?: string
 		query?: string
 		id?: string
 		offset?: number
-	}) {
-		const next = Object.fromEntries(
-			Object.entries(devices).filter(([id]) => input.active.includes(id)),
+		check?: string
+	}
+	// Serialize pairing changes and position commits.
+	async function reconcile(input: Grant) {
+		const { active, device } = input
+		if (
+			!Array.isArray(active) ||
+			active.some((id) => !valid.test(id)) ||
+			(device && !active.includes(device))
 		)
-		if (input.device) {
-			if (!valid.test(input.device) || !input.active.includes(input.device))
-				throw Error()
-			next[input.device] ??= randomBytes(32).toString('hex')
-		}
+			throw Error()
+		const next = Object.fromEntries(
+			Object.entries(devices).filter(([id]) => active.includes(id)),
+		)
+		if (device) next[device] ??= randomBytes(32).toString('hex')
 		if (JSON.stringify(next) !== JSON.stringify(devices)) {
 			await save('devices', next)
 			devices = next
+			for (const changed of sessions) changed()
 		}
+	}
+	async function grant(input: Grant) {
+		const commit = writes.then(() => reconcile(input))
+		writes = commit.catch(() => {})
+		await commit
 		if (input.device) return { key: devices[input.device] }
+		const snapshot = permitted
+		const verify = () => {
+			if (snapshot !== permitted) throw Error()
+		}
+		if (input.check)
+			return {
+				allowed: allowed(input.check) && entries.has(input.check),
+			}
 		if (input.id) {
 			const row = entries.get(input.id)
-			return { book: row ? await remoteView(row, true) : null }
+			const book = row && allowed(row.id) ? await remoteView(row, true) : null
+			verify()
+			return { book }
 		}
 		if (typeof input.query === 'string') {
 			opened()
 			const query = input.query.toLowerCase()
 			const found = [...entries.values()]
-				.filter((e) =>
-					(e.title + ' ' + e.author + ' ' + e.series)
-						.toLowerCase()
-						.includes(query),
+				.filter(
+					(e) =>
+						allowed(e.id) &&
+						(e.title + ' ' + e.author + ' ' + e.series)
+							.toLowerCase()
+							.includes(query),
 				)
-				.sort(
-					(a, b) =>
-						(places[b.id]?.updated ?? 0) - (places[a.id]?.updated ?? 0) ||
-						a.title.localeCompare(b.title),
-				)
+				.sort((a, b) => a.title.localeCompare(b.title))
 			const at = input.offset ?? 0
-			return {
-				books: await Promise.all(
-					found.slice(at, at + 16).map((e) => remoteView(e)),
-				),
-				total: found.length,
-			}
+			const books = await Promise.all(
+				found.slice(at, at + 16).map((e) => remoteView(e)),
+			)
+			verify()
+			return { books, total: found.length }
 		}
 		return { ok: true }
 	}
 	let writes = Promise.resolve()
-	async function request(req: Request) {
+	async function request(req: Request, abort?: () => void) {
 		const key = req.headers
 			.get('authorization')
 			?.match(/^Bearer ([0-9a-f]{64})$/)?.[1]
-		if (!key || !Object.values(devices).includes(key)) return empty(403)
+		const device = key && Object.keys(devices).find((id) => devices[id] === key)
+		if (!device) return empty(403)
+		if (closed || req.signal.aborted) return empty(503)
+		const current = () => !closed && devices[device] === key
+
 		const path = new URL(req.url).pathname
+		if (path === '/books/events' && req.method === 'GET') {
+			const previous = subscriptions.get(device)
+			if (!previous && subscriptions.size >= 12) return empty(503)
+			previous?.()
+			const encoder = new TextEncoder()
+			// Negative revisions are ignored by clients.
+			const heartbeat = encoder.encode('{"revision":-2,"ids":[]}\n')
+			let revision: number | undefined
+			let output: ReadableStreamDefaultController<Uint8Array>
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					output = controller
+				},
+				cancel() {
+					cleanup()
+				},
+			})
+			const pulse = setInterval(() => {
+				if (output.desiredSize && output.desiredSize > 0)
+					output.enqueue(heartbeat)
+			}, 15000)
+			pulse.unref()
+			function cleanup() {
+				if (!sessions.delete(changed)) return false
+				clearInterval(pulse)
+				subscriptions.delete(device!)
+				req.signal.removeEventListener('abort', finish)
+				return true
+			}
+			function finish() {
+				if (cleanup()) output.close()
+			}
+			function changed() {
+				if (!current()) return finish()
+				const snapshot = feed
+				const next = snapshot?.revision ?? 0
+				if (next === revision) return
+				revision = next
+				output.enqueue(
+					encoder.encode(
+						JSON.stringify({
+							revision,
+							ids: snapshot?.ids ?? [...entries.keys()],
+						}) + '\n',
+					),
+				)
+			}
+			subscriptions.set(device, () => {
+				finish()
+				abort?.()
+			})
+			sessions.add(changed)
+			req.signal.addEventListener('abort', finish, { once: true })
+			changed()
+			return new Response(stream, {
+				headers: { ...headers, 'Content-Type': 'application/x-ndjson' },
+			})
+		}
 		if (path === '/books' && req.method === 'GET') {
 			opened()
 			return json({
-				books: [...entries.values()].map((e) => view(e)),
+				revision: feed?.revision ?? 0,
+				books: [...entries.values()]
+					.filter((e) => allowed(e.id))
+					.map((e) => view(e)),
 				indexing: scanning,
 			})
 		}
 		const row = entries.get(req.headers.get('x-book') ?? '')
-		if (!row) return empty(404)
+		if (!row || !allowed(row.id)) return empty(404)
+		const live = () => current() && allowed(row.id)
+		if (abort) {
+			const changed = () => {
+				if (!live()) abort()
+			}
+			sessions.add(changed)
+			req.signal.addEventListener('abort', () => sessions.delete(changed), {
+				once: true,
+			})
+		}
 		if (req.method === 'POST' && path === '/books/place') {
 			const at = Number(req.headers.get('x-position') ?? -1)
 			if (!Number.isSafeInteger(at) || at < 0 || at > row.duration)
 				return empty(400)
 			const commit = writes.then(async () => {
-				if (!Object.values(devices).includes(key)) throw Error()
+				if (!live()) throw Error()
 				const next = { ...places, [row.id]: { at, updated: Date.now() } }
 				await save('places', next)
 				places = next
@@ -394,6 +520,7 @@ export function bookshelf(
 		if (path === '/books/item') return json(view(row, true))
 		if (path === '/books/cover' && row.cover) {
 			const art = await load(row.id, '')
+			if (!live()) return empty(404)
 			return art
 				? new Response(Buffer.from(art, 'base64'), {
 						headers: { ...headers, 'Content-Type': 'image/jpeg' },
@@ -429,6 +556,7 @@ export function bookshelf(
 				(await f.read(bytes, 0, bytes.length, start)).bytesRead !== bytes.length
 			)
 				return empty(503)
+			if (!live()) return empty(404)
 			return new Response(bytes, {
 				status: 206,
 				headers: {
@@ -445,11 +573,13 @@ export function bookshelf(
 	}
 	return {
 		start,
+		setFeed,
 		scan,
 		grant,
 		request,
 		close() {
 			closed = true
+			for (const changed of sessions) changed()
 			watcher?.close()
 			clearTimeout(timer)
 		},

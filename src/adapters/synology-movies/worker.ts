@@ -1,3 +1,4 @@
+import { thumbnails } from './thumbnails.ts'
 import { resultStore } from './results.ts'
 import { albumProbe } from './album-probe.ts'
 import { manage, type Journal, type LookupTimes } from './albums.ts'
@@ -28,6 +29,7 @@ function indexStatus() {
 	const status = results.status()
 	return status ? { ...status, lastLookup } : null
 }
+let dirtyGrants = false
 let leases = 0
 const registrations = new Set<Promise<void>>()
 let probes = 0
@@ -44,6 +46,7 @@ function priority<T extends unknown[], R>(read: (...args: T) => Promise<R>) {
 type State = {
 	key: string
 	tls?: Awaited<ReturnType<typeof identity>>
+	thumbnailGrants?: string[]
 	journal?: Journal
 	binding?: Binding
 	authority?: string
@@ -105,13 +108,11 @@ async function start(job?: Job, enable = false) {
 	if (!address || !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(address))
 		throw Error()
 	host = address
-	const { resolve, photo } = library(
-		binding,
-		fetch,
-		Date.now,
-		undefined,
-		results.get,
-	)
+	const {
+		resolve,
+		photo,
+		thumbnails: batch,
+	} = library(binding, fetch, Date.now, undefined, results.get)
 	const next = gateway({
 		resolve: priority(resolve),
 		photo: priority(photo),
@@ -148,8 +149,12 @@ async function start(job?: Job, enable = false) {
 		9443,
 		job?.signal,
 		state.tls,
-		async (req) =>
-			shelf ? shelf.request(req) : new Response(null, { status: 503 }),
+		async (req, abort) =>
+			shelf ? shelf.request(req, abort) : new Response(null, { status: 503 }),
+		thumbnails(
+			() => state?.thumbnailGrants ?? [],
+			() => priority(batch()),
+		),
 	)
 	if (workerData.booksRoot) {
 		const current = listener
@@ -230,7 +235,7 @@ async function command(
 				.export({ type: 'spki', format: 'der' })
 				.toString('base64'),
 		}
-	if (action === 'bind') {
+	if (action === 'bind' || action === 'book_feed') {
 		const [wrapped, iv, data, tag] = args
 			.envelope!.split('.')
 			.map((s) => Buffer.from(s, 'base64'))
@@ -240,6 +245,11 @@ async function command(
 		const payload = JSON.parse(
 			Buffer.concat([decipher.update(data!), decipher.final()]).toString(),
 		)
+		if (action === 'book_feed') {
+			if (!shelf || typeof payload?.url !== 'string') throw Error()
+			await shelf.setFeed(payload.url)
+			return { configured: true }
+		}
 		const binding = z
 			.object({
 				sid: z.string().regex(/^[A-Za-z0-9._~-]+$/),
@@ -321,6 +331,23 @@ async function command(
 		if (response.status !== 200) throw Error()
 		const grant = await response.json()
 		check(job)
+		if (grant?.kind === 'thumbnails') {
+			if (!listener) throw Error()
+			const hashes = z
+				.array(z.string().regex(/^[a-f0-9]{64}$/))
+				.max(256)
+				.parse(grant.active)
+			// Stop revoked reads before waiting on storage. New grants become
+			// usable only after the encrypted atomic replacement succeeds.
+			const prior = state.thumbnailGrants ?? []
+			if (dirtyGrants || JSON.stringify(prior) !== JSON.stringify(hashes)) {
+				dirtyGrants = true
+				state.thumbnailGrants = prior.filter((p) => hashes.includes(p))
+				await save({ ...state, thumbnailGrants: hashes }, job)
+				dirtyGrants = false
+			}
+			return { address: host, pin: listener.pin }
+		}
 		if (grant?.kind === 'books') {
 			if (!shelf || !listener) throw Error()
 			const result = await shelf.grant(grant)
