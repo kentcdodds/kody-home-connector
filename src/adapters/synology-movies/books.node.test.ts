@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
@@ -234,13 +234,14 @@ test('private listener delivers a large first grant and live removal without pol
 		randomBytes(32).toString('hex'),
 	)
 	await shelf.start()
+	const handler = vi.fn(shelf.request)
 	const { server } = await listen(
 		'127.0.0.1',
 		{ request: async () => new Response(), register: async () => [] },
 		0,
 		undefined,
 		undefined,
-		shelf.request,
+		handler,
 	)
 	try {
 		const device = 'a'.repeat(64),
@@ -255,8 +256,8 @@ test('private listener delivers a large first grant and live removal without pol
 		})
 		const address = server.address()
 		if (!address || typeof address === 'string') throw Error()
-		const response = await new Promise<import('node:http').IncomingMessage>(
-			(resolve, reject) => {
+		const subscribe = () =>
+			new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
 				get(
 					{
 						host: '127.0.0.1',
@@ -267,12 +268,21 @@ test('private listener delivers a large first grant and live removal without pol
 					},
 					resolve,
 				).on('error', reject)
-			},
-		)
+			})
+		server.prependOnceListener('request', (_req, res) => res.destroy())
+		await expect(subscribe()).rejects.toThrow()
+		expect(handler).not.toHaveBeenCalled()
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+		const response = await subscribe()
 		const lines = createInterface({ input: response })[Symbol.asyncIterator]()
 		expect(JSON.parse((await lines.next()).value ?? '').ids.length).toBe(
 			ids.length,
 		)
+		vi.advanceTimersByTime(15000)
+		expect(JSON.parse((await lines.next()).value ?? '')).toEqual({
+			revision: -2,
+			ids: [],
+		})
 		await shelf.grant({ active, feed: { revision: 6, ids: [] } })
 		expect(JSON.parse((await lines.next()).value ?? '')).toEqual({
 			revision: 6,
@@ -281,8 +291,91 @@ test('private listener delivers a large first grant and live removal without pol
 		await shelf.grant({ active: [] })
 		expect((await lines.next()).done).toBe(true)
 	} finally {
+		vi.useRealTimers()
 		server.closeAllConnections()
 		server.close()
+		shelf.close()
+		await rm(dir, { recursive: true, force: true })
+	}
+})
+
+test('household high-water mark survives removal, restart and new devices', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'audio-grants-'))
+	const secret = randomBytes(32).toString('hex')
+	const create = () => bookshelf(dir, join(dir, 'data'), secret)
+	let shelf = create()
+	try {
+		await shelf.start()
+		const a = 'a'.repeat(64),
+			b = 'b'.repeat(64),
+			id = 'c'.repeat(64)
+		const old = { revision: 4, ids: [id] }
+		await shelf.grant({ active: [a], device: a, feed: old })
+		await shelf.grant({ active: [], feed: { revision: 5, ids: [] } })
+		shelf.close()
+		shelf = create()
+		await shelf.start()
+		const active = [a, b]
+		for (const device of active) {
+			const { key } = await shelf.grant({ active, device, feed: old })
+			const snapshot = async () => {
+				const result = await shelf.request(
+					new Request('https://localhost/books/events', {
+						headers: { authorization: 'Bearer ' + key },
+					}),
+				)
+				const reader = result.body!.getReader()
+				const line = await reader.read()
+				await reader.cancel()
+				return JSON.parse(new TextDecoder().decode(line.value))
+			}
+			expect((await snapshot()).ids).toEqual([])
+			await shelf.grant({ active, feed: { ...old, revision: 5 } })
+			expect(await snapshot()).toEqual({ revision: 5, ids: [] })
+		}
+	} finally {
+		shelf.close()
+		await rm(dir, { recursive: true, force: true })
+	}
+})
+
+test('only the newest live subscription per device occupies a slot', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'audio-slots-'))
+	const shelf = bookshelf(
+		dir,
+		join(dir, 'data'),
+		randomBytes(32).toString('hex'),
+	)
+	try {
+		await shelf.start()
+		const active = Array.from({ length: 13 }, () =>
+			randomBytes(32).toString('hex'),
+		)
+		const keys: (string | undefined)[] = []
+		for (const device of active)
+			keys.push((await shelf.grant({ device, active })).key)
+		const abort = vi.fn()
+		const open = (index: number, signal?: AbortSignal) =>
+			shelf.request(
+				new Request('https://localhost/books/events', {
+					headers: { authorization: 'Bearer ' + keys[index] },
+					signal,
+				}),
+				abort,
+			)
+		const streams = []
+		for (let i = 0; i < 12; i++) streams.push(await open(i))
+		expect((await open(12)).status).toBe(503)
+		expect((await open(0, AbortSignal.abort())).status).toBe(503)
+		expect(abort).not.toHaveBeenCalled()
+		const replacement = await open(0)
+		expect(replacement.status).toBe(200)
+		expect(abort).toHaveBeenCalledTimes(1)
+		await streams[0]!.body!.cancel()
+		expect((await open(12)).status).toBe(503)
+		await replacement.body!.cancel()
+		expect((await open(12)).status).toBe(200)
+	} finally {
 		shelf.close()
 		await rm(dir, { recursive: true, force: true })
 	}

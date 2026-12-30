@@ -25,7 +25,9 @@ type Feed = {
 	catalog?: string[]
 	unsupported?: string[]
 }
-type Access = { key?: string; feed?: Feed }
+type Access = { key?: string; enrolled?: boolean }
+type SavedAccess = { household?: Feed; devices: Record<string, Access> }
+type LegacyAccess = Record<string, { key?: string; feed?: Feed }>
 type Position = { at: number; updated: number }
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const run = promisify(execFile)
@@ -49,10 +51,14 @@ export function bookshelf(
 ) {
 	let entries = new Map<string, Entry>(),
 		places: Record<string, Position> = {},
-		devices: Record<string, Access> = {}
+		devices: Record<string, Access> = {},
+		household: Feed | undefined
+	const subscriptions = new Map<string, () => void>()
+	const feedFor = (device: string) =>
+		devices[device]?.enrolled ? household : undefined
 	const sessions = new Set<() => void>()
 	const allowed = (device: string, id: string) =>
-		devices[device]?.feed?.ids.includes(id) === true
+		feedFor(device)?.ids.includes(id) === true
 	let watcher: FSWatcher | undefined,
 		timer: NodeJS.Timeout | undefined,
 		closed = false,
@@ -277,7 +283,7 @@ export function bookshelf(
 	async function start() {
 		await mkdir(dir, { recursive: true, mode: 0o700 })
 		// Legacy bearers have no authority until the first versioned grant.
-		devices = await load(
+		const saved = await load<SavedAccess | LegacyAccess>(
 			'access',
 			Object.fromEntries(
 				Object.entries(await load<Record<string, string>>('devices', {})).map(
@@ -285,6 +291,28 @@ export function bookshelf(
 				),
 			),
 		)
+		// Device IDs are hex, so the envelope cannot collide with a legacy key.
+		function isEnvelope(
+			value: SavedAccess | LegacyAccess,
+		): value is SavedAccess {
+			return 'devices' in value
+		}
+		if (isEnvelope(saved)) {
+			devices = saved.devices
+			household = saved.household
+		} else {
+			const legacy = saved
+			for (const { feed } of Object.values(legacy)) {
+				if (feed && feed.revision > (household?.revision ?? -1))
+					household = feed
+			}
+			for (const [id, { key, feed }] of Object.entries(legacy)) {
+				devices[id] = {
+					key,
+					enrolled: !!feed && feed.revision === household?.revision,
+				}
+			}
+		}
 		places = await load('places', {})
 		entries = new Map(
 			(await load<Entry[]>('index', [])).map((row) => [row.id, row]),
@@ -362,20 +390,27 @@ export function bookshelf(
 				))
 		)
 			throw Error()
+		// Keep the high-water mark even when the last device is unpaired.
+		const accepted =
+			feed && feed.revision > (household?.revision ?? -1) ? feed : household
 		const next: Record<string, Access> = {}
 		for (const id of active) {
 			const prev = devices[id]
-			const accepted =
-				feed && feed.revision > (prev?.feed?.revision ?? -1) ? feed : prev?.feed
 			next[id] = {
 				key:
 					prev?.key ??
 					(device === id ? randomBytes(32).toString('hex') : undefined),
-				feed: accepted,
+				// Equal revisions can enroll a device only in the saved snapshot.
+				enrolled:
+					prev?.enrolled || (!!feed && feed.revision === accepted?.revision),
 			}
 		}
-		if (JSON.stringify(next) !== JSON.stringify(devices)) {
-			await save('access', next)
+		if (
+			accepted !== household ||
+			JSON.stringify(next) !== JSON.stringify(devices)
+		) {
+			await save('access', { household: accepted, devices: next })
+			household = accepted
 			devices = next
 			for (const changed of sessions) changed()
 		}
@@ -387,7 +422,7 @@ export function bookshelf(
 		const scope = input.scope
 		if (input.device) return { key: devices[input.device]?.key }
 		if (!scope) return { ok: true }
-		const feed = devices[scope]?.feed
+		const feed = feedFor(scope)
 		const revision = feed?.revision ?? -1
 		const ids = new Set(feed?.ids)
 		const catalog = new Set(feed?.catalog ?? ids)
@@ -397,7 +432,7 @@ export function bookshelf(
 		]
 		const unlinked = [...entries.keys()].filter((id) => !catalog.has(id))
 		const verify = () => {
-			if (devices[scope]?.feed !== feed) throw Error()
+			if (feedFor(scope) !== feed) throw Error()
 		}
 		if (input.check)
 			return {
@@ -443,37 +478,62 @@ export function bookshelf(
 		const device =
 			key && Object.keys(devices).find((id) => devices[id]?.key === key)
 		if (!device) return empty(403)
+		if (closed || req.signal.aborted) return empty(503)
 		const current = () => !closed && devices[device]?.key === key
-		const feed = devices[device]?.feed
+		const feed = feedFor(device)
 		const path = new URL(req.url).pathname
 		if (path === '/books/events' && req.method === 'GET') {
-			let revision = -2
-			const stream = new TransformStream<Uint8Array, Uint8Array>()
-			const writer = stream.writable.getWriter()
-			const finish = () => {
-				sessions.delete(changed)
-				void writer.close().catch(() => {})
+			const previous = subscriptions.get(device)
+			if (!previous && subscriptions.size >= 12) return empty(503)
+			previous?.()
+			const encoder = new TextEncoder()
+			// -1 means no grant. Older clients already ignore revisions below -1.
+			const heartbeat = encoder.encode('{"revision":-2,"ids":[]}\n')
+			let revision: number | undefined
+			let output: ReadableStreamDefaultController<Uint8Array>
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					output = controller
+				},
+				cancel() {
+					cleanup()
+				},
+			})
+			const pulse = setInterval(() => {
+				if (output.desiredSize && output.desiredSize > 0)
+					output.enqueue(heartbeat)
+			}, 15000)
+			pulse.unref()
+			function cleanup() {
+				if (!sessions.delete(changed)) return false
+				clearInterval(pulse)
+				subscriptions.delete(device!)
+				req.signal.removeEventListener('abort', finish)
+				return true
+			}
+			function finish() {
+				if (cleanup()) output.close()
 			}
 			function changed() {
 				if (!current()) return finish()
-				const next = devices[device!]?.feed?.revision ?? -1
+				const snapshot = feedFor(device!)
+				const next = snapshot?.revision ?? -1
 				if (next === revision) return
 				revision = next
-				void writer
-					.write(
-						new TextEncoder().encode(
-							JSON.stringify({
-								revision: next,
-								ids: devices[device!]?.feed?.ids ?? [],
-							}) + '\n',
-						),
-					)
-					.catch(finish)
+				output.enqueue(
+					encoder.encode(
+						JSON.stringify({ revision, ids: snapshot?.ids ?? [] }) + '\n',
+					),
+				)
 			}
+			subscriptions.set(device, () => {
+				finish()
+				abort?.()
+			})
 			sessions.add(changed)
 			req.signal.addEventListener('abort', finish, { once: true })
 			changed()
-			return new Response(stream.readable, {
+			return new Response(stream, {
 				headers: { ...headers, 'Content-Type': 'application/x-ndjson' },
 			})
 		}

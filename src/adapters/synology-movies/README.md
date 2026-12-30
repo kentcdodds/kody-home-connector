@@ -43,23 +43,26 @@ authorize or a catalog query. Only a live device can receive a LAN bearer. Every
 exchange reconciles the set, including an explicit removal exchange. If
 disconnected at removal, access lasts until reconciliation. The bearer survives
 restarts. The authority supplies a versioned `feed` containing a nonnegative
-`revision` and allowed `ids` (SHA-256 of each exact UTF-8 flat filename).
-The same snapshot applies to each active device. Missing initial grants allow
+`revision` and allowed `ids` (SHA-256 of each exact UTF-8 flat filename). The
+same snapshot applies to each active device. Missing initial grants allow
 nothing, including for legacy keys. An absent snapshot retains the encrypted
-last accepted one. An empty newer list removes all access. Only a newer
-revision can replace the saved set. Use the target device hash as `scope`
-for a remote query, detail or membership check. Optional `catalog` and
-`unsupported` hash lists support mismatch reporting without authorizing files.
-No book bearer authorizes photos or video. Restrict gateway access to trusted private networks.
-Never forward the listener, log grant bodies or expose its port through a
-reverse proxy.
+last accepted one. An empty newer list removes all access. Only a newer revision
+can replace the saved set. The household revision survives removal of all
+devices. Use the target device hash as `scope` for a remote query, detail or
+membership check. Optional `catalog` and `unsupported` hash lists support
+mismatch reporting without authorizing files. No book bearer authorizes photos
+or video. Restrict gateway access to trusted private networks. Never forward the
+listener, log grant bodies or expose its port through a reverse proxy.
 
 GET /books/events sends the current revision and allowed IDs as a JSON line,
-then each accepted change. Reconnect after disconnection. Revocation cancels
-outstanding transfers. GET /books returns only authorized summaries. Send the opaque ID in X-Book for /books/item,
-/books/cover and /books/audio. Supply a single explicit byte range of at most 1
-MiB for audio. POST /books/place stores X-Position in milliseconds. The last
-accepted position wins per file. Paths and device credentials stay out of URLs.
+then each accepted change. Ignore heartbeat lines (`{"revision":-2,"ids":[]}`)
+sent every 15 seconds. Revision -1 means no grant. Only the newest connection
+per device stays open. Reconnect after disconnection. Revocation cancels
+outstanding transfers. GET /books returns only authorized summaries. Send the
+opaque ID in X-Book for /books/item, /books/cover and /books/audio. Supply a
+single explicit byte range of at most 1 MiB for audio. POST /books/place stores
+X-Position in milliseconds. The last accepted position wins per file. Paths and
+device credentials stay out of URLs.
 
 ## Still photo leases
 
@@ -187,8 +190,8 @@ identifiers or exception messages are included in this diagnostic.
 
 ## Thumbnail access
 
-The authenticated album channel accepts a separate `thumbnails` grant with
-an `active` list of SHA-256 bearer digests. Each grant replaces the list in
+The authenticated album channel accepts a separate `thumbnails` grant with an
+`active` list of SHA-256 bearer digests. Each grant replaces the list in
 encrypted listener state. The response contains only the address and pin.
 Revoking a digest stops pending batches too. Disable clears the state.
 

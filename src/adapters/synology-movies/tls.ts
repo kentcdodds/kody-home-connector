@@ -90,7 +90,8 @@ export async function listen(
 						? 'photo'
 						: 'movie'
 			if (
-				active[kind] >= 12 ||
+				// Limit event streams by authenticated device so reconnects can replace a full slot.
+				(kind !== 'events' && active[kind] >= 12) ||
 				((book || covers || req.url === '/photo') &&
 					host !== '127.0.0.1' &&
 					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
@@ -115,6 +116,7 @@ export async function listen(
 			try {
 				const controller = new AbortController()
 				res.once('close', () => controller.abort())
+				if (res.destroyed || res.closed || req.socket.destroyed) return
 				const response = await (
 					covers
 						? thumbnails!
@@ -128,9 +130,15 @@ export async function listen(
 						headers: req.headers as Record<string, string>,
 					}),
 				)
+				if (controller.signal.aborted || res.destroyed || res.closed) {
+					controller.abort()
+					await response.body?.cancel()
+					return
+				}
 				res.writeHead(response.status, Object.fromEntries(response.headers))
 				if (kind === 'events' && response.body) {
-					res.setTimeout(0)
+					req.socket.setKeepAlive(true, 10000)
+					res.setTimeout(45000)
 					const reader = response.body.getReader()
 					try {
 						while (!res.destroyed) {
