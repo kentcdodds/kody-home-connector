@@ -175,3 +175,18 @@ committed index is available. `indexed` tracks the replacement during a refresh.
 `total`, `pages`, `pageSize`, `skipped`, `retries`, `lastMs`, `elapsedMs` and
 optional `lastError` (class only). No provider request, names, dates,
 identifiers or exception messages are included in this diagnostic.
+
+## Thumbnail access
+
+The authenticated album channel accepts a separate `thumbnails` grant with
+an `active` list of SHA-256 bearer digests. Each grant replaces the list in
+encrypted listener state. The response contains only the address and pin.
+Revoking a digest stops pending batches too. Disable clears the state.
+
+On the pinned listener, GET `/thumbnails` takes that scope's bearer and an
+`X-Positions` header with one to twelve comma-separated opaque album and
+zero-based position pairs, separated by a colon. Results in `tiles` preserve
+order. Status is `empty`, `removed`, `retry` or `ok` with an opaque cache key
+and metadata-stripped base64 JPEG. Only small or medium previews up to 640
+pixels and 128 KiB can leave this route. Two batches of three concurrent reads
+are allowed. The listener checks current album sharing on each batch.

@@ -61,11 +61,12 @@ export async function listen(
 	signal?: AbortSignal,
 	saved?: Awaited<ReturnType<typeof identity>>,
 	books?: (req: Request) => Promise<Response>,
+	thumbnails?: (req: Request) => Promise<Response>,
 ) {
 	const { key, cert, pin } = saved ?? (await identity(host, signal))
 	signal?.throwIfAborted()
 	// Separate limits, so photo preloading cannot refuse a playing movie.
-	const active = { photo: 0, movie: 0, book: 0 }
+	const active = { photo: 0, movie: 0, book: 0, thumbnails: 0 }
 	const server = createServer(
 		{
 			key,
@@ -78,10 +79,17 @@ export async function listen(
 		},
 		async (req, res) => {
 			const book = books && req.url?.startsWith('/books')
-			const kind = book ? 'book' : req.url === '/photo' ? 'photo' : 'movie'
+			const covers = thumbnails && req.url === '/thumbnails'
+			const kind = covers
+				? 'thumbnails'
+				: book
+					? 'book'
+					: req.url === '/photo'
+						? 'photo'
+						: 'movie'
 			if (
 				active[kind] >= 12 ||
-				((book || req.url === '/photo') &&
+				((book || covers || req.url === '/photo') &&
 					host !== '127.0.0.1' &&
 					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
 						req.socket.remoteAddress ?? '',
@@ -94,7 +102,7 @@ export async function listen(
 							(req.method === 'POST' && req.url === '/books/place'))) ||
 					((req.url === '/open' || req.url === '/renew') &&
 						req.method === 'POST') ||
-					((req.url === '/range' || req.url === '/photo') &&
+					((covers || req.url === '/range' || req.url === '/photo') &&
 						req.method === 'GET')
 				)
 			) {
@@ -103,9 +111,14 @@ export async function listen(
 			}
 			active[kind]++
 			try {
-				const response = await (book ? books! : serve.request)(
+				const controller = new AbortController()
+				if (covers) res.once('close', () => controller.abort())
+				const response = await (
+					covers ? thumbnails! : book ? books! : serve.request
+				)(
 					new Request('https://localhost' + req.url, {
 						method: req.method,
+						signal: controller.signal,
 						headers: req.headers as Record<string, string>,
 					}),
 				)
