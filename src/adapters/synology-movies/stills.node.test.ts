@@ -418,3 +418,40 @@ test('an extend denial blocks a late video read and any outstanding ticket', asy
 	expect((await call('open', outstanding)).status).toBe(403)
 	expect((await call('ticket', grant!)).status).toBe(403)
 })
+
+test('losing a share while opening a movie revokes the album and identifies removal', async () => {
+	const service = gateway({
+		async redeem() {
+			return {
+				kind: 'stills',
+				album,
+				count: 2,
+				next: proof,
+				until: Date.now() + 45000,
+			}
+		},
+		async photo() {
+			return null
+		},
+		async resolve() {
+			throw new MissingShare()
+		},
+	})
+	const [grant] = await service.register(proof)
+	const post = (path: string, key: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: 'POST',
+				headers: {
+					authorization: 'Bearer ' + key,
+					'x-position': '1',
+					'x-clip': '3'.repeat(64),
+				},
+			}),
+		)
+	const ticket = (await post('ticket', grant!)).headers.get('x-ticket')!
+	const removed = await post('open', ticket)
+	expect(removed.status).toBe(410)
+	expect(removed.headers.get('x-album-removed')).toBe('1')
+	expect((await service.request(request(grant!, '0'))).status).toBe(403)
+})

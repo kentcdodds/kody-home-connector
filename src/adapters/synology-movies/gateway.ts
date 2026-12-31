@@ -319,7 +319,10 @@ export function gateway({
 			streams.delete(id)
 			if (error instanceof MissingShare) {
 				photos.revoke(error instanceof MissingPairing ? undefined : album)
-				return empty(410)
+				return new Response(null, {
+					status: 410,
+					headers: { ...headers, 'X-Album-Removed': '1' },
+				})
 			}
 			if (error instanceof PastEnd) return empty(404)
 			return empty(503)
