@@ -125,7 +125,7 @@ async function start(job?: Job, enable = false) {
 	const next = gateway({
 		resolve: priority(resolve),
 		photo: priority(photo),
-		crop,
+		crop: crop && priority(crop),
 		async redeem(ticket) {
 			const response = await fetch(authority, {
 				method: 'POST',
