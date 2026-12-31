@@ -59,6 +59,7 @@ export function gateway({
 	photo,
 	crop,
 	now = Date.now,
+	journal,
 }: {
 	redeem: (ticket: string) => Promise<Page | StillGrant | null>
 	photo?: ReturnType<typeof library>['photo']
@@ -70,12 +71,18 @@ export function gateway({
 		count?: number,
 	) => Promise<Movie>
 	now?: () => number
+	journal?: Parameters<typeof stills>[3]
 }) {
 	const runCrop = latest()
-	const photos = stills(photo, now, async (ticket) => {
-		const result = await redeem(ticket)
-		return result?.kind === 'extend' ? result : null
-	})
+	const photos = stills(
+		photo,
+		now,
+		async (ticket) => {
+			const result = await redeem(ticket)
+			return result?.kind === 'extend' ? result : null
+		},
+		journal,
+	)
 	const tickets = new Map<
 		string,
 		{ page: Lease; index: number; deadline: number; owner?: string }
@@ -192,7 +199,7 @@ export function gateway({
 							return crop(held.album, Number(raw), { ...parsed, signal })
 						})
 						if (held.removed) return removed()
-						if (held.until <= now()) return empty(403)
+						if (held.refresh || held.until <= now()) return empty(403)
 						if (!bytes) return empty(409)
 						return new Response(Buffer.from(bytes), {
 							headers: {
@@ -208,7 +215,7 @@ export function gateway({
 								error instanceof MissingPairing ? undefined : held.album,
 							)
 						if (held.removed) return removed()
-						if (held.until <= now()) return empty(403)
+						if (held.refresh || held.until <= now()) return empty(403)
 						if (error instanceof PastEnd) return empty(409)
 						return empty(503)
 					}
@@ -233,7 +240,7 @@ export function gateway({
 			if (pathname === '/ticket' && req.method === 'POST') {
 				const raw = req.headers.get('x-position') ?? ''
 				const fingerprint = req.headers.get('x-clip') ?? ''
-				const held = photos.authorize(id, raw)
+				const held = photos.authorize(id, raw, true)
 				if (
 					!held ||
 					!/^[a-f0-9]{64}$/.test(fingerprint) ||
@@ -252,7 +259,7 @@ export function gateway({
 					fingerprint,
 					count: held.count,
 					until: () => held.until,
-					live: () => photos.authorize(id, raw) === held,
+					live: () => photos.authorize(id, raw, true) === held,
 					removed: () => held.removed === true,
 				}
 				const token = issue(tickets, {
@@ -297,7 +304,7 @@ export function gateway({
 				const token = issue(streams, {
 					page,
 					file,
-					deadline: now() + 4 * 3600000,
+					deadline: now() + ('live' in page ? 12 : 4) * 3600000,
 					idle: 'live' in page ? now() + 45000 : Infinity,
 				})
 				return new Response(null, {
@@ -327,7 +334,9 @@ export function gateway({
 						status: 204,
 						headers: {
 							...headers,
-							'X-Lease-Ms': String(Math.max(0, stream.page.until() - now())),
+							'X-Lease-Ms': String(
+								Math.min(45000, Math.max(0, stream.page.until() - now())),
+							),
 						},
 					})
 				}
@@ -359,6 +368,7 @@ export function gateway({
 			const bytes = await file.read(start, end)
 			if (bytes.length !== end - start + 1 || !(await check(stream.page))) {
 				streams.delete(id)
+				if ('live' in stream.page && stream.page.removed()) return gone()
 				return empty(410)
 			}
 			return new Response(Buffer.from(bytes), {
@@ -372,7 +382,9 @@ export function gateway({
 				},
 			})
 		} catch (error) {
-			streams.delete(id)
+			// A transient file read does not invalidate the authorized stream.
+			if (error instanceof MissingShare || error instanceof PastEnd)
+				streams.delete(id)
 			if (error instanceof MissingShare) {
 				photos.revoke(error instanceof MissingPairing ? undefined : album)
 				return gone()

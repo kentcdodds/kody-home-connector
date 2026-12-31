@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { gateway } from './gateway.ts'
-import { library, opaque } from './library.ts'
+import { library, opaque, PastEnd } from './library.ts'
 import { movies } from './index.ts'
 import { defaultInterface } from './tls.ts'
 import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
@@ -216,7 +216,12 @@ for (const team of [true, false])
 		status = 206
 		now += 15000
 		changed = true
-		await expect(file.read(0, 0)).rejects.toThrow()
+		for (const pause of [0, 3600000, 15000, 15000]) {
+			now += pause
+			expect((await file.read(0, 0)).length).toBe(1)
+		}
+		now += 15000
+		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 		changed = false
 		removed = true
 		await expect(file.read(0, 0)).rejects.toThrow()
@@ -312,50 +317,99 @@ test('the listener follows the preferred default route', () => {
 	expect(defaultInterface('')).toBeUndefined()
 })
 
-test('a clip keeps playing when new photos move it in the album', async () => {
-	let now = 0,
-		added = 0,
+test.each([true, false])(
+	'the same clip survives additions and deletions before it, team=%s',
+	async (team) => {
+		let now = 0,
+			added = 1,
+			removed = false
+		const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
+		const album = opaque(
+			team ? 'home.team.v1' : 'home.album.v1',
+			binding.album,
+			binding.share,
+		)
+		const video = (id: number) => ({
+			type: 'video',
+			id,
+			additional: { thumbnail: { unit_id: id, cache_key: 'c', m: 'ready' } },
+		})
+		const transport: typeof fetch = async (_, options) => {
+			if (options?.method !== 'POST')
+				return new Response(Uint8Array.of(1), {
+					status: 206,
+					headers: {
+						'content-type': 'video/mp4',
+						'content-range': 'bytes 0-0/200',
+						'content-length': '1',
+					},
+				})
+			const params = new URLSearchParams(String(options.body))
+			if (params.get('method') === 'me')
+				return Response.json({ success: true, data: { id: 6 } })
+			if (params.get('method') === 'count')
+				return Response.json({ success: true, data: { count: added + 1 } })
+			const at = Number(params.get('offset'))
+			const items = Array.from({ length: added }, () => ({ type: 'photo' }))
+			const list = params.get('api')?.endsWith('Album')
+				? [
+						{
+							name: 'A',
+							item_count: added + 1,
+							id: 1,
+							passphrase: binding.share,
+						},
+					]
+				: [...items, ...(removed ? [] : [video(2)])].slice(
+						at,
+						at + Number(params.get('limit')),
+					)
+			return Response.json({ success: true, data: { list } })
+		}
+		const file = await library(binding, transport, () => now).resolve(
+			album,
+			1,
+			opaque('home.video.v1.' + album, 2, 'c'),
+			2,
+		)
+		added = 3
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		added = 301
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		// The old last position is now out of bounds.
+		added = 0
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		// A ticket without a count still follows edits in both directions.
+		added = 200
+		const legacy = await library(binding, transport, () => now).resolve(
+			album,
+			200,
+			opaque('home.video.v1.' + album, 2, 'c'),
+		)
+		for (added of [245, 160]) {
+			now += 15000
+			expect((await legacy.read(0, 0)).length).toBe(1)
+		}
+		// A brief miss keeps playing. A lasting one ends the film.
+		removed = true
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
 		removed = false
-	const binding = { sid: randomUUID(), album: 1, share: randomUUID() }
-	const album = opaque('home.team.v1', binding.album, binding.share)
-	const video = (id: number) => ({
-		type: 'video',
-		id,
-		additional: { thumbnail: { unit_id: id, cache_key: 'c', m: 'ready' } },
-	})
-	const transport: typeof fetch = async (_, options) => {
-		if (options?.method !== 'POST')
-			return new Response(Uint8Array.of(1), {
-				status: 206,
-				headers: {
-					'content-type': 'video/mp4',
-					'content-range': 'bytes 0-0/200',
-					'content-length': '1',
-				},
-			})
-		const params = new URLSearchParams(String(options.body))
-		const at = Number(params.get('offset'))
-		const items = Array.from({ length: added }, () => ({ type: 'photo' }))
-		const list = params.get('api')?.endsWith('Album')
-			? [{ name: 'A', item_count: 9, id: 1, passphrase: binding.share }]
-			: [...items, ...(removed ? [] : [video(2)])].slice(
-					at,
-					at + Number(params.get('limit')),
-				)
-		return Response.json({ success: true, data: { list } })
-	}
-	const file = await library(binding, transport, () => now).resolve(
-		album,
-		0,
-		opaque('home.video.v1.' + album, 2, 'c'),
-	)
-	added = 3
-	now += 15000
-	expect((await file.read(0, 0)).length).toBe(1)
-	removed = true
-	now += 15000
-	await expect(file.read(0, 0)).rejects.toThrow()
-})
+		now += 60000
+		expect((await file.read(0, 0)).length).toBe(1)
+		removed = true
+		now += 15000
+		for (const pause of [0, 3600000, 15000, 15000]) {
+			now += pause
+			expect((await file.read(0, 0)).length).toBe(1)
+		}
+		now += 15000
+		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
+	},
+)
 
 for (const space of ['SYNO.Foto', 'SYNO.FotoTeam'])
 	test(

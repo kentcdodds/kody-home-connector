@@ -23,9 +23,9 @@ payloads, headers or upstream request targets. Playback uses POST /open and GET
 /range with bearer headers. A successful /open returns the playback bearer in
 `X-Playback` and the size in `X-Length`. Each range is explicit and at most 256
 KiB. While paused, send POST /renew with the playback bearer every 40 seconds
-and again before resuming. Require 204 to continue. Restart or rebinding clears
-outstanding leases. Use `synology_movies_disable` to close the listener and
-delete the local pairing.
+and again before resuming. Require 204 to continue. A restart clears outstanding
+stream keys and unspent tickets. Use `synology_movies_disable` to close the
+listener and delete the local pairing.
 
 ## Local audiobook access
 
@@ -83,16 +83,23 @@ names that describe a school, housing development or other single site, and
 National Park Service Land Resources Division boundaries offline. Shared Space
 requests never ask for GPS or addresses.
 
-A lease lasts at most 45 seconds. An active read after 15 seconds triggers one
-asynchronous `extend` exchange. An outage cannot extend a lease, and an explicit
-denial ends it. Reauthorize on expiry. Only four still reads reach DSM
-concurrently. A per-listener cache retains at most 64 entries and 24 MB of
-cleaned bytes for ten seconds, checking the grant even on hits. DSM shares are
-checked on every uncached read, so a removed share can still answer from that
-cache for up to ten seconds. A position beyond the end of a shortened album
-keeps the lease and returns 204 once a new read checks the length. A cached
-photo can still answer until then. The viewer chooses the next positions to
-preload.
+When both peers support `X-Home-Local-Lease: 1`, the authority can grant up to
+12 hours of access to the current pairing and album. The first read after 15
+seconds triggers a background policy check. Its repeatable handle cannot
+register another reader. Lost responses leave the existing deadline intact. Only
+a successful check can extend that deadline. Legacy authorities continue to use
+a one-use extension proof and a 45-second lease.
+
+A change in album size can invalidate position-based reads and crops with 403
+while a fingerprint-verified movie continues. A change of slideshow selection
+expires that grant. Removal of a share, loss of pairing or a policy denial ends
+access. Reauthorize on expiry. Only four still reads reach DSM concurrently. A
+per-listener cache retains at most 64 entries and 24 MB of cleaned bytes for ten
+seconds, checking the grant even on hits. DSM shares are checked on every
+uncached read, so a removed share can still answer from that cache for up to ten
+seconds. A position beyond the end of a shortened album keeps the lease and
+returns 204 once a new read checks the length. A cached photo can still answer
+until then. The viewer chooses the next positions to preload.
 
 ### Original detail
 
@@ -133,8 +140,10 @@ denial or removal invalidates the lease, including outstanding tickets. A
 stalled authority cannot extend access. Local streams idle out after 45 seconds.
 Renew before playback and at most 18 seconds apart while active or paused.
 Respect the shorter X-Lease-Ms remaining authorization returned by /renew.
-Discard expired playback bearers and acquire a fresh ticket. A restart loses all
-capabilities and requires a new authority grant.
+Discard expired playback bearers and acquire a fresh ticket. An encrypted
+snapshot bound to the connector pairing retains the album bearer digest and
+policy check state across restarts. Disabling the listener deletes it. The
+original client can request a fresh ticket until its grant expires.
 
 ## Parent album grants
 

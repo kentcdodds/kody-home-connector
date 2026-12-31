@@ -17,6 +17,7 @@ import {
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
+import { localGrants } from './local-grants.ts'
 import { gateway } from './gateway.ts'
 import { library, opaque, type Binding } from './library.ts'
 import { bookshelf } from './books.ts'
@@ -97,6 +98,9 @@ async function stop() {
 		await new Promise<void>((resolve) => old.server.close(() => resolve()))
 	}
 }
+let journal: object | undefined
+// Policy checks on local grants. Each one ends within two seconds.
+const renewals = new Set<Promise<unknown>>()
 async function start(job?: Job, enable = false) {
 	check(job)
 	if (!state?.binding || !state.authority) throw Error()
@@ -122,28 +126,63 @@ async function start(job?: Job, enable = false) {
 		results.get,
 		await decoder(workerData.ffmpeg),
 	)
-	const next = gateway({
-		resolve: priority(resolve),
-		photo: priority(photo),
-		crop: crop && priority(crop),
-		async redeem(ticket) {
-			const response = await fetch(authority, {
-				method: 'POST',
-				redirect: 'error',
-				signal: AbortSignal.timeout(2000),
-				headers: { 'x-home-album-read': ticket },
-			})
-			if (response.status >= 500) throw Error()
+	await stop()
+	// Let the old listener record a late refusal before reading the snapshot.
+	await Promise.allSettled(renewals)
+	await new Promise((resolve) => setImmediate(resolve))
+	check(job)
+	const saved = localGrants(path + '.albums', sharedSecret, state.key)
+	async function exchange(ticket: string) {
+		const response = await fetch(authority, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.timeout(2000),
+			headers: { 'x-home-album-read': ticket, 'x-home-local-lease': '1' },
+		})
+		// Only an explicit refusal invalidates a local grant. Proxies,
+		// overload and an older authority can return other error statuses.
+		if (ticket.startsWith('hc1_')) {
+			if (response.status === 410) return null
 			if (
 				response.status !== 200 ||
 				!response.headers.get('content-type')?.startsWith('application/json')
 			)
-				return null
-			return response.json()
+				throw Error()
+			const status = await response.json()
+			if (status?.kind !== 'extend' || status.next !== ticket) throw Error()
+			return status
+		}
+		if (response.status >= 500) throw Error()
+		if (
+			response.status !== 200 ||
+			!response.headers.get('content-type')?.startsWith('application/json')
+		)
+			return null
+		return response.json()
+	}
+	// A refusal can arrive before startup finishes or while stopping. Only a
+	// replacement listener or a disabled pairing ends this one's right to save.
+	const writer = (journal = {})
+	const next = gateway({
+		journal: {
+			load: saved.load,
+			save(entries) {
+				if (journal === writer) saved.save(entries)
+			},
+		},
+		resolve: priority(resolve),
+		photo: priority(photo),
+		crop: crop && priority(crop),
+		redeem(ticket) {
+			const result = exchange(ticket)
+			if (ticket.startsWith('hc1_')) {
+				renewals.add(result)
+				const done = () => renewals.delete(result)
+				result.then(done, done)
+			}
+			return result
 		},
 	})
-	check(job)
-	await stop()
 	check(job)
 	if (!state.tls)
 		await save(
@@ -209,8 +248,11 @@ async function command(
 ) {
 	check(job)
 	if (action === 'disable') {
+		journal = undefined
 		await stop()
 		await rm(path, { force: true })
+		await rm(path + '.albums', { force: true })
+		await rm(path + '.albums.new', { force: true })
 		await rm(path + '.books', { force: true, recursive: true })
 		await results.clear()
 		// The recipient belongs to this pairing and must not outlive it.

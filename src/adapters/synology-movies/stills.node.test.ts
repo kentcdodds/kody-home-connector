@@ -504,3 +504,197 @@ test('a removal found by a photo read reaches an open video on renewal', async (
 	expect(renewed.status).toBe(410)
 	expect(renewed.headers.get('x-album-removed')).toBe('1')
 })
+
+test('local access survives lost status replies, stays bounded and honors refusal', async () => {
+	let now = 0,
+		checks = 0,
+		refused = false
+	const handle = 'hc1_' + 'b'.repeat(64)
+	const service = gateway({
+		now: () => now,
+		async redeem(key) {
+			if (key === proof)
+				return {
+					kind: 'stills',
+					album,
+					count: 1,
+					next: handle,
+					until: now + 24 * 3600000,
+				}
+			expect(key).toBe(handle)
+			checks++
+			if (refused) return null
+			throw Error('unreachable')
+		},
+		async photo() {
+			return null
+		},
+		async resolve() {
+			return {
+				size: 1,
+				async read() {
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	await expect(service.register(handle)).rejects.toThrow()
+	const [grant] = await service.register(proof)
+	const call = (path: string, token: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'range' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + token,
+					'x-position': '0',
+					'x-clip': 'a'.repeat(64),
+					range: 'bytes=0-0',
+				},
+			}),
+		)
+	const ticket = (await call('ticket', grant!)).headers.get('x-ticket')!
+	const play = (await call('open', ticket)).headers.get('x-playback')!
+	expect((await call('open', ticket)).status).toBe(403)
+	for (let i = 0; i < 185; i++) {
+		now += 18000
+		expect((await call('renew', play)).headers.get('x-lease-ms')).toBe('45000')
+		if (i < 84) expect((await call('range', play)).status).toBe(206)
+		expect((await service.request(request(grant!, '0'))).status).toBe(204)
+	}
+	expect(checks).toBe(185)
+	refused = true
+	now += 18000
+	await call('renew', play)
+	await new Promise((resolve) => setImmediate(resolve))
+	expect((await call('range', play)).headers.get('x-album-removed')).toBe('1')
+	expect((await call('ticket', grant!)).status).toBe(403)
+	const [other] = await service.register(proof)
+	now += 12 * 3600000
+	expect((await service.request(request(other!, '0'))).status).toBe(403)
+})
+
+test('a restarted listener accepts only unexpired verifiers of this pairing and forgets refusals', async () => {
+	const { localGrants } = await import('./local-grants.ts')
+	const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+	const { randomUUID } = await import('node:crypto')
+	const dir = mkdtempSync('./.test-grants-')
+	try {
+		const file = dir + '/albums'
+		const secret = randomUUID(),
+			pairing = randomUUID()
+		const journal = localGrants(file, secret, pairing)
+		let now = 0,
+			refused = false
+		const make = () =>
+			gateway({
+				journal,
+				now: () => now,
+				async redeem(key) {
+					if (key === proof)
+						return {
+							kind: 'stills',
+							album,
+							count: 1,
+							next: 'hc1_' + '2'.repeat(64),
+							until: 43200000,
+						}
+					if (refused) return null
+					throw Error()
+				},
+				async photo() {
+					return null
+				},
+				async resolve() {
+					throw Error()
+				},
+			})
+		const [token] = await make().register(proof)
+		expect(readFileSync(file, 'utf8').includes(album)).toBe(false)
+		expect(localGrants(file, secret, randomUUID()).load()).toEqual([])
+		now += 1800000
+		const next = make()
+		expect((await next.request(request(token!, '0'))).status).toBe(204)
+		refused = true
+		now += 18000
+		await next.request(request(token!, '0'))
+		await new Promise((resolve) => setImmediate(resolve))
+		expect(journal.load()).toEqual([])
+		expect((await make().request(request(token!, '0'))).status).toBe(403)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('stale photo and crop positions refresh while pinned ranges and paused renewals continue', async () => {
+	let now = 0,
+		refresh = false,
+		revoked = false
+	const next = 'hc1_' + 'a'.repeat(64)
+	const service = gateway({
+		now: () => now,
+		async redeem(ticket) {
+			if (revoked) return null
+			return {
+				kind: ticket === proof ? 'stills' : 'extend',
+				album,
+				count: 3,
+				until: now + 43200000,
+				next,
+				refresh,
+			}
+		},
+		async photo() {
+			return null
+		},
+		async crop() {
+			return new Uint8Array(1)
+		},
+		async resolve() {
+			return {
+				size: 1,
+				async read() {
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	const [grant] = await service.register(proof)
+	const call = (path: string, key: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'range' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + key,
+					'x-position': '2',
+					'x-clip': 'a'.repeat(64),
+					range: 'bytes=0-0',
+				},
+			}),
+		)
+	const ticket = (await call('ticket', grant!)).headers.get('x-ticket')!
+	const play = (await call('open', ticket)).headers.get('x-playback')!
+	const read = async (crop: boolean) => {
+		const req = request(grant!, '1')
+		req.headers.set('x-photo-removal', '1')
+		if (crop)
+			req.headers.set('x-photo-crop', 'a'.repeat(64) + ',0,0,1000000,1000000')
+		return service.request(req)
+	}
+	for (const shifted of [false, false, true, true]) {
+		refresh = shifted
+		now += 18000
+		expect((await call('renew', play)).status).toBe(204)
+		await new Promise((resolve) => setImmediate(resolve))
+		expect((await call('range', play)).status).toBe(206)
+		expect((await read(false)).status).toBe(shifted ? 403 : 204)
+		expect((await read(true)).status).toBe(shifted ? 403 : 200)
+		// A film reopens by fingerprint even while photo positions are stale.
+		expect((await call('ticket', grant!)).status).toBe(204)
+	}
+	revoked = true
+	now += 18000
+	await call('renew', play)
+	await new Promise((resolve) => setImmediate(resolve))
+	expect((await call('range', play)).headers.get('x-album-removed')).toBe('1')
+	expect((await read(false)).status).toBe(410)
+})

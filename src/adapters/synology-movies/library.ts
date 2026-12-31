@@ -590,28 +590,77 @@ function reader(
 		fingerprint: string,
 		count = 1000000,
 	): Promise<Movie> {
-		async function lookup() {
-			const [item] = await browse(album, offset, 1)
-			if (item?.fingerprint === fingerprint) return item
-			// Photos added or removed during playback move the clip in its album.
-			const start = Math.max(0, offset - 50)
-			const nearby = await browse(album, start, Math.min(100, count - start))
-			const moved = nearby.find((near) => near?.fingerprint === fingerprint)
-			if (!moved) throw Error()
-			return moved
+		if (offset >= count) throw new PastEnd()
+		let position = offset
+		async function find(start: number, limit: number) {
+			// An earlier deletion can leave the old last position past the end.
+			const rows = await browse(album, start, limit).catch((error) => {
+				if (error instanceof PastEnd) return []
+				throw error
+			})
+			const index = rows.findIndex((row) => row?.fingerprint === fingerprint)
+			if (index < 0) return
+			position = start + index
+			return rows[index]!
 		}
-		const unit = await lookup()
+		async function lookup() {
+			const item = await find(position, 1)
+			if (item) return item
+			const start = Math.max(0, position - 50)
+			const nearby = await find(start, 100)
+			if (nearby) return nearby
+			// Later edits can also move it back toward the ticket's position.
+			const original = Math.max(0, offset - 50)
+			if (original !== start) {
+				const returned = await find(original, 100)
+				if (returned) return returned
+			}
+			// A bulk import or deletion before the film can move it by
+			// more than a page. Check the same distance from the new end
+			// without scanning an entire library for an unknown fingerprint.
+			if (count !== 1000000 && !album.startsWith('f1ad0001')) {
+				const length =
+					album === teamAlbum
+						? (await query('SYNO.FotoTeam.Browse.Item', '1', 'count', {})).count
+						: (await select(album, 0)).count
+				if (
+					typeof length === 'number' &&
+					Number.isSafeInteger(length) &&
+					length > 0
+				) {
+					const shifted = Math.max(0, offset + length - count - 50)
+					if (shifted !== start && shifted !== original) {
+						const moved = await find(shifted, 100)
+						if (moved) return moved
+					}
+				}
+			}
+		}
+		const found = await lookup()
+		if (!found) throw Error()
+		const unit = found
 		let verified = now()
+		let missed = 0
 		const quality =
 			['high', 'medium', 'low', 'orig_h264'].find((q) =>
 				unit.qualities.includes(q),
 			) ?? 'original'
 		let size = 0
 		let [from, other] = scopes(unit)
+		let checking: Promise<void> | undefined
+		// Overlapping ranges share one check, so a single miss counts once.
+		async function recheck() {
+			// The search is bounded and a thumbnail can be rebuilding, so one
+			// miss proves nothing. Five in a row, at least 15 seconds apart,
+			// mean it was removed. A pause does not count toward that.
+			// A lost share or a failed request still throws its own error.
+			if (await lookup()) missed = 0
+			else if (++missed >= 5) throw new PastEnd()
+			verified = now()
+		}
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
-				await lookup()
-				verified = now()
+				await (checking ??= recheck().finally(() => (checking = undefined)))
 			}
 			const target = new URL(endpoint)
 			target.search = new URLSearchParams({
