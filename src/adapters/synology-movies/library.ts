@@ -647,15 +647,20 @@ function reader(
 			) ?? 'original'
 		let size = 0
 		let [from, other] = scopes(unit)
+		let checking: Promise<void> | undefined
+		// Overlapping ranges share one check, so a single miss counts once.
+		async function recheck() {
+			// The search is bounded and a thumbnail can be rebuilding, so one
+			// miss proves nothing. Five in a row, at least 15 seconds apart,
+			// mean it was removed. A pause does not count toward that.
+			// A lost share or a failed request still throws its own error.
+			if (await lookup()) missed = 0
+			else if (++missed >= 5) throw new PastEnd()
+			verified = now()
+		}
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
-				// The search is bounded and a thumbnail can be rebuilding, so one
-				// miss proves nothing. Five in a row, at least 15 seconds apart,
-				// mean it was removed. A pause does not count toward that.
-				// A lost share or a failed request still throws its own error.
-				if (await lookup()) missed = 0
-				else if (++missed >= 5) throw new PastEnd()
-				verified = now()
+				await (checking ??= recheck().finally(() => (checking = undefined)))
 			}
 			const target = new URL(endpoint)
 			target.search = new URLSearchParams({

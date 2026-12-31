@@ -99,6 +99,8 @@ async function stop() {
 	}
 }
 let journal: object | undefined
+// Policy checks on local grants. Each one ends within two seconds.
+const renewals = new Set<Promise<unknown>>()
 async function start(job?: Job, enable = false) {
 	check(job)
 	if (!state?.binding || !state.authority) throw Error()
@@ -125,8 +127,39 @@ async function start(job?: Job, enable = false) {
 		await decoder(workerData.ffmpeg),
 	)
 	await stop()
+	// Let the old listener record a late refusal before reading the snapshot.
+	await Promise.allSettled(renewals)
+	await new Promise((resolve) => setImmediate(resolve))
 	check(job)
 	const saved = localGrants(path + '.albums', sharedSecret, state.key)
+	async function exchange(ticket: string) {
+		const response = await fetch(authority, {
+			method: 'POST',
+			redirect: 'error',
+			signal: AbortSignal.timeout(2000),
+			headers: { 'x-home-album-read': ticket, 'x-home-local-lease': '1' },
+		})
+		// Only an explicit refusal invalidates a local grant. Proxies,
+		// overload and an older authority can return other error statuses.
+		if (ticket.startsWith('hc1_')) {
+			if (response.status === 410) return null
+			if (
+				response.status !== 200 ||
+				!response.headers.get('content-type')?.startsWith('application/json')
+			)
+				throw Error()
+			const status = await response.json()
+			if (status?.kind !== 'extend' || status.next !== ticket) throw Error()
+			return status
+		}
+		if (response.status >= 500) throw Error()
+		if (
+			response.status !== 200 ||
+			!response.headers.get('content-type')?.startsWith('application/json')
+		)
+			return null
+		return response.json()
+	}
 	// A refusal can arrive before startup finishes or while stopping. Only a
 	// replacement listener or a disabled pairing ends this one's right to save.
 	const writer = (journal = {})
@@ -140,33 +173,14 @@ async function start(job?: Job, enable = false) {
 		resolve: priority(resolve),
 		photo: priority(photo),
 		crop: crop && priority(crop),
-		async redeem(ticket) {
-			const response = await fetch(authority, {
-				method: 'POST',
-				redirect: 'error',
-				signal: AbortSignal.timeout(2000),
-				headers: { 'x-home-album-read': ticket, 'x-home-local-lease': '1' },
-			})
-			// Only an explicit refusal invalidates a local grant. Proxies,
-			// overload and an older authority can return other error statuses.
+		redeem(ticket) {
+			const result = exchange(ticket)
 			if (ticket.startsWith('hc1_')) {
-				if (response.status === 410) return null
-				if (
-					response.status !== 200 ||
-					!response.headers.get('content-type')?.startsWith('application/json')
-				)
-					throw Error()
-				const status = await response.json()
-				if (status?.kind !== 'extend' || status.next !== ticket) throw Error()
-				return status
+				renewals.add(result)
+				const done = () => renewals.delete(result)
+				result.then(done, done)
 			}
-			if (response.status >= 500) throw Error()
-			if (
-				response.status !== 200 ||
-				!response.headers.get('content-type')?.startsWith('application/json')
-			)
-				return null
-			return response.json()
+			return result
 		},
 	})
 	check(job)
