@@ -94,6 +94,25 @@ keeps the lease and returns 204 once a new read checks the length. A cached
 photo can still answer until then. The viewer chooses the next positions to
 preload.
 
+### Original detail
+
+A still preview can advertise an opaque 64-character lowercase hex
+`X-Photo-Source`. Send the same position and bearer with
+`X-Photo-Crop: source,left,top,right,bottom`. Edges are integers in millionths
+of the upright image, from 0 through 1000000. Success echoes the exact crop
+header and returns a metadata-free JPEG within 1920 × 1080 and 2 MB, without
+upscaling. Invalid rectangles return 400, a changed item or revision 409, and an
+unavailable or superseded read 503. Lease and removal rules still apply.
+
+Each crop checks the album and revision before fetching the original and again
+before replying. Crops bypass the preview cache. One low-priority FFmpeg process
+runs at a time, with only the newest request kept, a five-second deadline, 64 MB
+input and 80 MP decode limits, and a 640 MiB Linux address space limit. JPEG and
+PNG stream directly. HEIC needs FFmpeg 9 or newer on Linux and a memory-backed
+/dev/shm for seeking within a tiled image. The connector unlinks its temporary
+file before writing any data. It retains neither the original nor the crop after
+the request.
+
 ## Local movie tickets
 
 Only issue a stills grant to a client authorized to read **both** stills and

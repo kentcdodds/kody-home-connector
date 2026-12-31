@@ -1,6 +1,14 @@
 import type { resultStore } from './results.ts'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import {
+	maxBytes,
+	maxPixels,
+	region,
+	type Crop,
+	type Format,
+	type Decoder,
+} from './crop.ts'
 import { clean } from './jpeg.ts'
 import { captionPlace } from './caption-place.ts'
 import { everyAlbum, dsmCode, isStill } from './album-api.ts'
@@ -32,10 +40,14 @@ type Share = {
 	passphrase: string
 }
 type Item = {
+	filename?: string
+	filesize?: number
+	indexed_time?: number
 	time?: number
 	type: string
 	id: number
 	additional?: Geography & {
+		resolution?: { width: number; height: number }
 		thumbnail?: {
 			unit_id: number
 			cache_key: string
@@ -57,6 +69,38 @@ export function library(
 	now = Date.now,
 	signal?: AbortSignal,
 	snapshot?: ReturnType<typeof resultStore>['get'],
+	decoder: Decoder = {
+		ffmpeg: 'ffmpeg',
+		formats: new Set(['jpeg_pipe', 'png_pipe']),
+	},
+) {
+	const { resolve, probe, photo, thumbnails } = reader(
+		binding,
+		transport,
+		now,
+		signal,
+		snapshot,
+		decoder,
+	)
+	async function crop(album: string, offset: number, request: Crop) {
+		const stop = signal
+			? AbortSignal.any([signal, request.signal])
+			: request.signal
+		return reader(binding, transport, now, stop, snapshot, decoder).readRegion(
+			album,
+			offset,
+			{ ...request, signal: stop },
+		)
+	}
+	return { resolve, probe, photo, thumbnails, crop }
+}
+function reader(
+	binding: Binding,
+	transport: typeof fetch,
+	now: typeof Date.now,
+	signal: AbortSignal | undefined,
+	snapshot: ReturnType<typeof resultStore>['get'] | undefined,
+	decoder: Decoder,
 ) {
 	const Cookie = 'id=' + binding.sid
 	async function query(
@@ -247,8 +291,8 @@ export function library(
 					? '["thumbnail"]'
 					: still
 						? team
-							? '["thumbnail"]'
-							: '["thumbnail","address","gps"]'
+							? '["thumbnail","resolution"]'
+							: '["thumbnail","resolution","address","gps"]'
 						: '["thumbnail","video_meta","video_convert"]',
 				...(team
 					? { sort_by: '"takentime"', sort_direction: '"desc"' }
@@ -275,6 +319,119 @@ export function library(
 				shared,
 			]
 		return [{ space: 'SYNO.Foto', scope: { passphrase: from.passphrase } }]
+	}
+	function original(album: string, item: Item, space: string) {
+		const thumb = item.additional?.thumbnail
+		const dimensions = item.additional?.resolution
+		const ext =
+			typeof item.filename === 'string'
+				? /\.([a-z]+)$/i.exec(item.filename)?.[1].toLowerCase()
+				: undefined
+		const format: Format | undefined =
+			ext === 'jpg' || ext === 'jpeg'
+				? 'jpeg_pipe'
+				: ext === 'png'
+					? 'png_pipe'
+					: ext === 'heic' || ext === 'heif'
+						? 'mov'
+						: undefined
+		if (
+			!format ||
+			!decoder.formats.has(format) ||
+			!isStill(item.type) ||
+			!Number.isSafeInteger(item.id) ||
+			item.id < 1 ||
+			!thumb ||
+			!Number.isSafeInteger(thumb.unit_id) ||
+			thumb.unit_id < 1 ||
+			typeof thumb.cache_key !== 'string' ||
+			!thumb.cache_key ||
+			thumb.cache_key.length > 512 ||
+			(item.filesize !== undefined &&
+				(!Number.isSafeInteger(item.filesize) ||
+					item.filesize < 1 ||
+					item.filesize > maxBytes)) ||
+			(dimensions &&
+				!(
+					dimensions.width > 0 &&
+					dimensions.height > 0 &&
+					dimensions.width * dimensions.height <= maxPixels
+				))
+		)
+			return
+		// Bind the space that actually served the preview. Owned albums mix
+		// two namespaces, so a client must not be able to select the other.
+		const source = createHmac('sha256', binding.sid)
+			.update(
+				JSON.stringify([
+					'home.photo.v1',
+					album,
+					item.id,
+					space,
+					thumb.unit_id,
+					thumb.cache_key,
+					item.indexed_time,
+					item.filesize,
+					format,
+					dimensions?.width,
+					dimensions?.height,
+				]),
+			)
+			.digest('hex')
+		return { format, source }
+	}
+	async function readRegion(album: string, offset: number, request: Crop) {
+		async function lookup() {
+			const found = await items(album, offset, 1, true)
+			const item = found.items[0]
+			if (item)
+				for (const scope of scopes(found)) {
+					if (!scope) continue
+					const info = original(album, item, scope.space)
+					if (info?.source === request.source)
+						return { ...scope, ...info, item }
+				}
+		}
+		const match = await lookup()
+		if (!match) return null
+		const { space, scope, item, format } = match
+		const response = await transport(endpoint, {
+			method: 'POST',
+			redirect: 'error',
+			signal,
+			headers: {
+				Cookie,
+				'Content-Type': 'application/x-www-form-urlencoded',
+				'Accept-Encoding': 'identity',
+			},
+			body: new URLSearchParams({
+				api: space + '.Download',
+				method: 'download',
+				version: '2',
+				item_id: JSON.stringify([item.id]),
+				download_type: 'source',
+				force_download: 'true',
+				...scope,
+				...(scope.passphrase && { _sharing_id: scope.passphrase }),
+			}).toString(),
+		})
+		const length = Number(response.headers.get('content-length'))
+		if (
+			response.status !== 200 ||
+			!response.body ||
+			response.redirected ||
+			length > maxBytes ||
+			!/^(image\/(jpeg|png|heic|heif)|application\/octet-stream)(;|$)/i.test(
+				response.headers.get('content-type') ?? '',
+			)
+		) {
+			await response.body?.cancel()
+			throw Error()
+		}
+		const bytes = await region(response.body, format, request, decoder.ffmpeg)
+		// A replacement or removal during the download must never be labelled
+		// with the revision advertised before it.
+		return (await lookup()) ? bytes : null
 	}
 	async function render(
 		album: string,
@@ -352,8 +509,10 @@ export function library(
 			return response.body
 		}
 		const [first, second] = scopes(found)
+		let selected = first
 		const body = await picture(first).catch((error) => {
 			if (!second) throw error
+			selected = second
 			return picture(second)
 		})
 		const chunks: Buffer[] = []
@@ -374,10 +533,12 @@ export function library(
 			time > -2208988800000 && time <= now() + 86400000 && time !== 0
 				? new Date(time).toISOString()
 				: null
+		const source = original(album, item, selected.space)?.source
 		const place = team ? null : captionPlace(item.additional)
 		return {
 			bytes,
 			headers: {
+				...(source && { 'X-Photo-Source': source }),
 				...(date && {
 					'X-Photo-Day': date.slice(0, 10),
 					'X-Photo-Time': date.slice(11, 16),
@@ -558,7 +719,7 @@ export function library(
 				: null
 		}
 	}
-	return { resolve, probe, photo, thumbnails }
+	return { resolve, probe, photo, thumbnails, readRegion }
 }
 export async function decode(bytes: Buffer, signal?: AbortSignal) {
 	signal?.throwIfAborted()
