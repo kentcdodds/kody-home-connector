@@ -640,6 +640,7 @@ function reader(
 		if (!found) throw Error()
 		const unit = found
 		let verified = now()
+		let missed: number | undefined
 		const quality =
 			['high', 'medium', 'low', 'orig_h264'].find((q) =>
 				unit.qualities.includes(q),
@@ -648,9 +649,11 @@ function reader(
 		let [from, other] = scopes(unit)
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
-				// A verified film that is nowhere near its old places was removed.
-				// A failed request throws its own error and stays recoverable.
-				if (!(await lookup())) throw new PastEnd()
+				// The search is bounded and a thumbnail can be rebuilding, so one
+				// miss proves nothing. A minute of misses means it was removed.
+				// A lost share or a failed request still throws its own error.
+				if (await lookup()) missed = undefined
+				else if (now() - (missed ??= now()) >= 60000) throw new PastEnd()
 				verified = now()
 			}
 			const target = new URL(endpoint)

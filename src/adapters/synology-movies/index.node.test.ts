@@ -216,7 +216,9 @@ for (const team of [true, false])
 		status = 206
 		now += 15000
 		changed = true
-		await expect(file.read(0, 0)).rejects.toThrow()
+		expect((await file.read(0, 0)).length).toBe(1)
+		now += 60000
+		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 		changed = false
 		removed = true
 		await expect(file.read(0, 0)).rejects.toThrow()
@@ -388,8 +390,17 @@ test.each([true, false])(
 			now += 15000
 			expect((await legacy.read(0, 0)).length).toBe(1)
 		}
+		// A brief miss keeps playing. A lasting one ends the film.
 		removed = true
 		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		removed = false
+		now += 60000
+		expect((await file.read(0, 0)).length).toBe(1)
+		removed = true
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		now += 60000
 		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 	},
 )
