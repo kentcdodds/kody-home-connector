@@ -9,7 +9,7 @@ export type StillGrant = {
 }
 type Read = ReturnType<typeof library>['photo']
 type Frame = Awaited<ReturnType<Read>>
-type Lease = StillGrant & { checkAt: number }
+type Lease = StillGrant & { checkAt: number; removed?: boolean }
 
 // Scope caches to this binding and listener. Every hit still requires a live
 // lease. Count in-flight work separately from retained JPEGs.
@@ -91,7 +91,10 @@ export function stills(
 	// Without an album, end every lease on this listener.
 	function revoke(album?: string) {
 		for (const held of leases.values())
-			if (!album || held.album === album) held.until = 0
+			if (!album || held.album === album) {
+				held.until = 0
+				held.removed = true
+			}
 		for (const key of cache.keys())
 			if (!album || key.startsWith(album + ':')) drop(key)
 	}
@@ -132,7 +135,7 @@ export function stills(
 		pending.set(key, { result, holders })
 		return result
 	}
-	async function get(id: string, raw: string, videoStill: boolean) {
+	function authorize(id: string, raw: string) {
 		const lease = leases.get(id)
 		if (
 			!lease ||
@@ -142,6 +145,11 @@ export function stills(
 		)
 			return undefined
 		if (now() >= lease.checkAt) void renew(lease)
+		return lease
+	}
+	async function get(id: string, raw: string, videoStill: boolean) {
+		const lease = authorize(id, raw)
+		if (!lease) return undefined
 		try {
 			const frame = await load(lease, Number(raw), videoStill)
 			return now() < lease.until ? frame : undefined
@@ -151,5 +159,5 @@ export function stills(
 			return 'removed' as const
 		}
 	}
-	return { register, get }
+	return { register, get, authorize, revoke }
 }

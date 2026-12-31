@@ -92,8 +92,7 @@ export async function listen(
 			if (
 				// Limit event streams by authenticated device so reconnects can replace a full slot.
 				(kind !== 'events' && active[kind] >= 12) ||
-				((book || covers || req.url === '/photo') &&
-					host !== '127.0.0.1' &&
+				(host !== '127.0.0.1' &&
 					!/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
 						req.socket.remoteAddress ?? '',
 					)) ||
@@ -103,7 +102,9 @@ export async function listen(
 					(book &&
 						(req.method === 'GET' ||
 							(req.method === 'POST' && req.url === '/books/place'))) ||
-					((req.url === '/open' || req.url === '/renew') &&
+					((req.url === '/ticket' ||
+						req.url === '/open' ||
+						req.url === '/renew') &&
 						req.method === 'POST') ||
 					((covers || req.url === '/range' || req.url === '/photo') &&
 						req.method === 'GET')

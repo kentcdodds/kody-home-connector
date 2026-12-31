@@ -1,5 +1,10 @@
 import { stills, type StillGrant } from './stills.ts'
-import type { library } from './library.ts'
+import {
+	MissingPairing,
+	MissingShare,
+	PastEnd,
+	type library,
+} from './library.ts'
 import { randomBytes, createHash } from 'node:crypto'
 
 export type Page = {
@@ -14,11 +19,22 @@ export type Movie = {
 	size: number
 	read: (start: number, end: number) => Promise<Uint8Array>
 }
-type Lease = Page & {
-	checkAt: number
-	denied?: boolean
-	pending?: Promise<void>
+type Local = {
+	album: string
+	offset: number
+	fingerprint: string
+	count: number
+	until: () => number
+	live: () => boolean
+	removed: () => boolean
 }
+type Lease =
+	| Local
+	| (Page & {
+			checkAt: number
+			denied?: boolean
+			pending?: Promise<void>
+	  })
 const key = () => randomBytes(32).toString('hex')
 const digest = (token: string) =>
 	createHash('sha256').update(token).digest('hex')
@@ -27,6 +43,14 @@ const headers = {
 	'X-Content-Type-Options': 'nosniff',
 }
 const empty = (status: number) => new Response(null, { status, headers })
+const gone = () =>
+	new Response(null, {
+		status: 410,
+		headers: { ...headers, 'X-Album-Removed': '1' },
+	})
+// The NAS confirmed that the share is gone. Any other lost lease stays a 403.
+const lost = (page?: Lease) =>
+	page && 'live' in page && page.removed() ? gone() : empty(403)
 
 export function gateway({
 	redeem,
@@ -40,6 +64,7 @@ export function gateway({
 		album: string,
 		offset: number,
 		fingerprint: string,
+		count?: number,
 	) => Promise<Movie>
 	now?: () => number
 }) {
@@ -49,11 +74,11 @@ export function gateway({
 	})
 	const tickets = new Map<
 		string,
-		{ page: Lease; index: number; deadline: number }
+		{ page: Lease; index: number; deadline: number; owner?: string }
 	>()
 	const streams = new Map<
 		string,
-		{ page: Lease; file: Movie; deadline: number }
+		{ page: Lease; file: Movie; deadline: number; idle: number }
 	>()
 	function issue<T extends { deadline: number }>(
 		map: Map<string, T>,
@@ -68,7 +93,13 @@ export function gateway({
 		).unref()
 		return token
 	}
+	function expired(page: Lease) {
+		return 'live' in page
+			? now() >= page.until()
+			: page.denied || now() >= page.until
+	}
 	async function check(page: Lease) {
+		if ('live' in page) return page.live()
 		if (page.denied || now() >= page.until) return false
 		if (!page.pending && now() < page.checkAt) return true
 		// Share one redemption across concurrent reads. Never replay a lost proof.
@@ -118,7 +149,7 @@ export function gateway({
 			grant.until <= now()
 		)
 			throw Error()
-		const page: Lease = { ...grant, checkAt: now() + 15000 }
+		const page = { ...grant, checkAt: now() + 15000 }
 		return page.clips.map((clip, index) =>
 			clip === null
 				? null
@@ -138,6 +169,7 @@ export function gateway({
 		const id = digest(auth[1]!)
 		const { pathname, search } = new URL(req.url)
 		if (search) return empty(403)
+		let album: string | undefined
 		try {
 			if (pathname === '/photo' && req.method === 'GET') {
 				const frame = await photos.get(
@@ -158,12 +190,49 @@ export function gateway({
 					},
 				})
 			}
+			if (pathname === '/ticket' && req.method === 'POST') {
+				const raw = req.headers.get('x-position') ?? ''
+				const fingerprint = req.headers.get('x-clip') ?? ''
+				const held = photos.authorize(id, raw)
+				if (
+					!held ||
+					!/^[a-f0-9]{64}$/.test(fingerprint) ||
+					tickets.size >= 4096
+				)
+					return empty(403)
+				// One reader's unused tickets cannot crowd out other readers.
+				let unused = 0
+				for (const ticket of tickets.values())
+					if (ticket.owner === id && ++unused >= 64) return empty(429)
+				// Retain the original lease by identity. A renewal shares its deadline,
+				// a revocation kills every ticket and stream, even during a read.
+				const page: Local = {
+					album: held.album,
+					offset: Number(raw),
+					fingerprint,
+					count: held.count,
+					until: () => held.until,
+					live: () => photos.authorize(id, raw) === held,
+					removed: () => held.removed === true,
+				}
+				const token = issue(tickets, {
+					page,
+					index: 0,
+					owner: id,
+					// The shared lease is checked again when the ticket is used.
+					deadline: now() + 15000,
+				})
+				return new Response(null, {
+					status: 204,
+					headers: { ...headers, 'X-Ticket': token },
+				})
+			}
 			if (pathname === '/open' && req.method === 'POST') {
 				const grant = tickets.get(id)
 				tickets.delete(id)
 				// A viewer can leave at any time. Expired access must not hold a slot.
 				for (const [key, open] of streams)
-					if (open.page.denied || now() >= open.page.until) streams.delete(key)
+					if (expired(open.page) || open.idle <= now()) streams.delete(key)
 				if (
 					!grant ||
 					now() >= grant.deadline ||
@@ -172,10 +241,12 @@ export function gateway({
 				)
 					return empty(403)
 				const { page, index } = grant
+				album = page.album
 				const file = await resolve(
 					page.album,
 					page.offset + index,
-					page.clips[index]!.slice(0, 64),
+					'live' in page ? page.fingerprint : page.clips[index]!.slice(0, 64),
+					'live' in page ? page.count : undefined,
 				)
 				if (
 					!Number.isSafeInteger(file.size) ||
@@ -187,6 +258,7 @@ export function gateway({
 					page,
 					file,
 					deadline: now() + 4 * 3600000,
+					idle: 'live' in page ? now() + 45000 : Infinity,
 				})
 				return new Response(null, {
 					status: 204,
@@ -199,20 +271,41 @@ export function gateway({
 			}
 			if (pathname === '/renew' && req.method === 'POST') {
 				const stream = streams.get(id)
-				if (!stream || now() >= stream.deadline) return empty(403)
+				if (!stream || now() >= stream.idle || now() >= stream.deadline)
+					return empty(403)
 				// Check again before playing even if the decoder has buffered bytes.
-				if (!stream.page.pending && stream.page.checkAt < stream.page.until)
+				if (
+					!('live' in stream.page) &&
+					!stream.page.pending &&
+					stream.page.checkAt < stream.page.until
+				)
 					stream.page.checkAt = now()
-				if (await check(stream.page)) return empty(204)
+				if (await check(stream.page)) {
+					if (!('live' in stream.page)) return empty(204)
+					stream.idle = now() + 45000
+					return new Response(null, {
+						status: 204,
+						headers: {
+							...headers,
+							'X-Lease-Ms': String(Math.max(0, stream.page.until() - now())),
+						},
+					})
+				}
 				streams.delete(id)
-				return empty(403)
+				return lost(stream.page)
 			}
 			if (pathname !== '/range' || req.method !== 'GET') return empty(404)
 			const stream = streams.get(id)
-			if (!stream || now() >= stream.deadline || !(await check(stream.page))) {
+			if (
+				!stream ||
+				now() >= stream.idle ||
+				now() >= stream.deadline ||
+				!(await check(stream.page))
+			) {
 				streams.delete(id)
-				return empty(403)
+				return lost(stream?.page)
 			}
+			if ('live' in stream.page) stream.idle = now() + 45000
 			const range = /^bytes=(\d{1,15})-(\d{1,15})$/.exec(
 				req.headers.get('range') ?? '',
 			)
@@ -222,6 +315,7 @@ export function gateway({
 				{ file } = stream
 			if (start > end || end >= file.size || end - start >= 262144)
 				return empty(416)
+			album = stream.page.album
 			const bytes = await file.read(start, end)
 			if (bytes.length !== end - start + 1 || !(await check(stream.page))) {
 				streams.delete(id)
@@ -237,8 +331,13 @@ export function gateway({
 					'Content-Length': String(bytes.length),
 				},
 			})
-		} catch {
+		} catch (error) {
 			streams.delete(id)
+			if (error instanceof MissingShare) {
+				photos.revoke(error instanceof MissingPairing ? undefined : album)
+				return gone()
+			}
+			if (error instanceof PastEnd) return empty(404)
 			return empty(503)
 		}
 	}

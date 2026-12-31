@@ -14,7 +14,7 @@ export class MissingShare extends Error {}
 // The pairing itself is gone, so no album on this listener may be served.
 export class MissingPairing extends MissingShare {}
 // The share still exists, but became shorter than the position in a lease.
-class PastEnd extends Error {}
+export class PastEnd extends Error {}
 export type Binding = { sid: string; album: number; share: string }
 type Share = {
 	owner_user_id?: number
@@ -427,12 +427,14 @@ export function library(
 		album: string,
 		offset: number,
 		fingerprint: string,
+		count = 1000000,
 	): Promise<Movie> {
 		async function lookup() {
 			const [item] = await browse(album, offset, 1)
 			if (item?.fingerprint === fingerprint) return item
 			// Photos added or removed during playback move the clip in its album.
-			const nearby = await browse(album, Math.max(0, offset - 50), 100)
+			const start = Math.max(0, offset - 50)
+			const nearby = await browse(album, start, Math.min(100, count - start))
 			const moved = nearby.find((near) => near?.fingerprint === fingerprint)
 			if (!moved) throw Error()
 			return moved
