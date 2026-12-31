@@ -26,6 +26,7 @@ type Local = {
 	count: number
 	until: () => number
 	live: () => boolean
+	removed: () => boolean
 }
 type Lease =
 	| Local
@@ -42,6 +43,14 @@ const headers = {
 	'X-Content-Type-Options': 'nosniff',
 }
 const empty = (status: number) => new Response(null, { status, headers })
+const gone = () =>
+	new Response(null, {
+		status: 410,
+		headers: { ...headers, 'X-Album-Removed': '1' },
+	})
+// The NAS confirmed that the share is gone. Any other lost lease stays a 403.
+const lost = (page?: Lease) =>
+	page && 'live' in page && page.removed() ? gone() : empty(403)
 
 export function gateway({
 	redeem,
@@ -204,6 +213,7 @@ export function gateway({
 					count: held.count,
 					until: () => held.until,
 					live: () => photos.authorize(id, raw) === held,
+					removed: () => held.removed === true,
 				}
 				const token = issue(tickets, {
 					page,
@@ -282,7 +292,7 @@ export function gateway({
 					})
 				}
 				streams.delete(id)
-				return empty(403)
+				return lost(stream.page)
 			}
 			if (pathname !== '/range' || req.method !== 'GET') return empty(404)
 			const stream = streams.get(id)
@@ -293,7 +303,7 @@ export function gateway({
 				!(await check(stream.page))
 			) {
 				streams.delete(id)
-				return empty(403)
+				return lost(stream?.page)
 			}
 			if ('live' in stream.page) stream.idle = now() + 45000
 			const range = /^bytes=(\d{1,15})-(\d{1,15})$/.exec(
@@ -325,10 +335,7 @@ export function gateway({
 			streams.delete(id)
 			if (error instanceof MissingShare) {
 				photos.revoke(error instanceof MissingPairing ? undefined : album)
-				return new Response(null, {
-					status: 410,
-					headers: { ...headers, 'X-Album-Removed': '1' },
-				})
+				return gone()
 			}
 			if (error instanceof PastEnd) return empty(404)
 			return empty(503)

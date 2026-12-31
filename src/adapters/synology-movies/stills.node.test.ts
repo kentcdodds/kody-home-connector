@@ -457,3 +457,50 @@ test('losing a share while opening a movie revokes the album and identifies remo
 	expect(removed.headers.get('x-album-removed')).toBe('1')
 	expect((await service.request(request(grant!, '0'))).status).toBe(403)
 })
+
+test('a removal found by a photo read reaches an open video on renewal', async () => {
+	let missing = false
+	const service = gateway({
+		async redeem() {
+			return {
+				kind: 'stills',
+				album,
+				count: 2,
+				next: proof,
+				until: Date.now() + 45000,
+			}
+		},
+		async photo() {
+			if (missing) throw new MissingShare()
+			return null
+		},
+		async resolve() {
+			return {
+				size: 1,
+				async read() {
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	const [grant] = await service.register(proof)
+	const call = (path: string, token: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'photo' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + token,
+					'x-position': '1',
+					'x-clip': '3'.repeat(64),
+				},
+			}),
+		)
+	const ticket = (await call('ticket', grant!)).headers.get('x-ticket')!
+	const play = (await call('open', ticket)).headers.get('x-playback')!
+	expect((await call('renew', play)).status).toBe(204)
+	missing = true
+	await call('photo', grant!)
+	const renewed = await call('renew', play)
+	expect(renewed.status).toBe(410)
+	expect(renewed.headers.get('x-album-removed')).toBe('1')
+})
