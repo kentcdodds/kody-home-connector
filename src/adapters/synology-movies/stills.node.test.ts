@@ -624,3 +624,75 @@ test('a restarted listener accepts only unexpired verifiers of this pairing and 
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+test('stale photo and crop positions refresh while pinned ranges and paused renewals continue', async () => {
+	let now = 0,
+		refresh = false,
+		revoked = false
+	const next = 'hc1_' + 'a'.repeat(64)
+	const service = gateway({
+		now: () => now,
+		async redeem(ticket) {
+			if (revoked) return null
+			return {
+				kind: ticket === proof ? 'stills' : 'extend',
+				album,
+				count: 3,
+				until: now + 43200000,
+				next,
+				refresh,
+			}
+		},
+		async photo() {
+			return null
+		},
+		async crop() {
+			return new Uint8Array(1)
+		},
+		async resolve() {
+			return {
+				size: 1,
+				async read() {
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	const [grant] = await service.register(proof)
+	const call = (path: string, key: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'range' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + key,
+					'x-position': '2',
+					'x-clip': 'a'.repeat(64),
+					range: 'bytes=0-0',
+				},
+			}),
+		)
+	const ticket = (await call('ticket', grant!)).headers.get('x-ticket')!
+	const play = (await call('open', ticket)).headers.get('x-playback')!
+	const read = async (crop: boolean) => {
+		const req = request(grant!, '1')
+		req.headers.set('x-photo-removal', '1')
+		if (crop)
+			req.headers.set('x-photo-crop', 'a'.repeat(64) + ',0,0,1000000,1000000')
+		return service.request(req)
+	}
+	for (const shifted of [false, false, true, true]) {
+		refresh = shifted
+		now += 18000
+		expect((await call('renew', play)).status).toBe(204)
+		await new Promise((resolve) => setImmediate(resolve))
+		expect((await call('range', play)).status).toBe(206)
+		expect((await read(false)).status).toBe(shifted ? 403 : 204)
+		expect((await read(true)).status).toBe(shifted ? 403 : 200)
+	}
+	revoked = true
+	now += 18000
+	await call('renew', play)
+	await new Promise((resolve) => setImmediate(resolve))
+	expect((await call('range', play)).headers.get('x-album-removed')).toBe('1')
+	expect((await read(false)).status).toBe(410)
+})

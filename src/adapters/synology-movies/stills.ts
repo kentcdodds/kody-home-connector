@@ -6,6 +6,7 @@ export type StillGrant = {
 	album: string
 	count: number
 	next: string
+	refresh?: boolean
 	until: number
 }
 type Read = ReturnType<typeof library>['photo']
@@ -87,6 +88,7 @@ export function stills(
 	}
 	async function renew(held: Lease) {
 		const deadline = held.until
+		const stale = held.refresh
 		const local = held.next.startsWith('hc1_')
 		held.checkAt = deadline
 		try {
@@ -102,9 +104,13 @@ export function stills(
 				now() >= deadline
 			) {
 				held.until = 0
-				held.removed = local
-			} else Object.assign(held, lease(g))
-			if (local && held.until !== deadline) persist()
+				held.removed = local && g === null
+			} else {
+				const refresh = held.refresh || g.refresh
+				Object.assign(held, lease(g), { refresh })
+			}
+			if (local && (held.until !== deadline || stale !== held.refresh))
+				persist()
 		} catch {
 			// Only a read-only status handle is repeatable. A lost one-use
 			// exchange still expires at its original short deadline.
@@ -128,7 +134,8 @@ export function stills(
 	}
 	function load(lease: Lease, position: number, videoStill: boolean) {
 		const { album } = lease
-		const key = album + ':' + position + (videoStill ? ':still' : '')
+		const key =
+			album + ':' + lease.count + ':' + position + (videoStill ? ':still' : '')
 		const hit = cache.get(key)
 		if (hit && hit.until > now()) return Promise.resolve(hit.frame)
 		const started = pending.get(key)
@@ -163,7 +170,7 @@ export function stills(
 		pending.set(key, { result, holders })
 		return result
 	}
-	function authorize(id: string, raw: string) {
+	function authorize(id: string, raw: string, playback = false) {
 		const lease = leases.get(id)
 		if (
 			!lease ||
@@ -173,15 +180,22 @@ export function stills(
 		)
 			return undefined
 		if (now() >= lease.checkAt) void renew(lease)
+		if (lease.refresh && !playback) return undefined
 		return lease
 	}
 	async function get(id: string, raw: string, videoStill: boolean) {
 		const lease = authorize(id, raw)
-		if (!lease)
-			return leases.get(id)?.removed ? ('removed' as const) : undefined
+		if (!lease) {
+			// Legacy leases report a known removal on the detecting request
+			// only. Local policy refusals arrive between requests.
+			const prior = leases.get(id)
+			return prior?.removed && prior.next.startsWith('hc1_')
+				? ('removed' as const)
+				: undefined
+		}
 		try {
 			const frame = await load(lease, Number(raw), videoStill)
-			return now() < lease.until ? frame : undefined
+			return !lease.refresh && now() < lease.until ? frame : undefined
 		} catch (error) {
 			if (!(error instanceof MissingShare)) throw error
 			revoke(error instanceof MissingPairing ? undefined : lease.album)

@@ -1,3 +1,4 @@
+import { latest, rectangle } from './crop.ts'
 import { stills, type StillGrant } from './stills.ts'
 import {
 	MissingPairing,
@@ -56,11 +57,13 @@ export function gateway({
 	redeem,
 	resolve,
 	photo,
+	crop,
 	now = Date.now,
 	journal,
 }: {
 	redeem: (ticket: string) => Promise<Page | StillGrant | null>
 	photo?: ReturnType<typeof library>['photo']
+	crop?: ReturnType<typeof library>['crop']
 	resolve: (
 		album: string,
 		offset: number,
@@ -70,6 +73,7 @@ export function gateway({
 	now?: () => number
 	journal?: Parameters<typeof stills>[3]
 }) {
+	const runCrop = latest()
 	const photos = stills(
 		photo,
 		now,
@@ -179,13 +183,49 @@ export function gateway({
 		let album: string | undefined
 		try {
 			if (pathname === '/photo' && req.method === 'GET') {
+				const raw = req.headers.get('x-position') ?? ''
+				const removed = () =>
+					empty(req.headers.get('x-photo-removal') === '1' ? 410 : 403)
+				const header = req.headers.get('x-photo-crop')
+				if (header !== null) {
+					const held = photos.authorize(id, raw)
+					if (!held) return empty(403)
+					const parsed = rectangle(header)
+					if (!parsed) return empty(400)
+					if (!crop) return empty(409)
+					try {
+						const bytes = await runCrop(req.signal, async (signal) => {
+							if (held.until <= now()) return null
+							return crop(held.album, Number(raw), { ...parsed, signal })
+						})
+						if (held.removed) return removed()
+						if (held.refresh || held.until <= now()) return empty(403)
+						if (!bytes) return empty(409)
+						return new Response(Buffer.from(bytes), {
+							headers: {
+								...headers,
+								'Content-Type': 'image/jpeg',
+								'Content-Length': String(bytes.length),
+								'X-Photo-Crop': header,
+							},
+						})
+					} catch (error) {
+						if (error instanceof MissingShare)
+							photos.revoke(
+								error instanceof MissingPairing ? undefined : held.album,
+							)
+						if (held.removed) return removed()
+						if (held.refresh || held.until <= now()) return empty(403)
+						if (error instanceof PastEnd) return empty(409)
+						return empty(503)
+					}
+				}
 				const frame = await photos.get(
 					id,
-					req.headers.get('x-position') ?? '',
+					raw,
 					req.headers.get('x-video-still') === '1',
 				)
-				if (frame === 'removed')
-					return empty(req.headers.get('x-photo-removal') === '1' ? 410 : 403)
+				if (frame === 'removed') return removed()
 				if (frame === undefined) return empty(403)
 				if (frame === null) return empty(204)
 				return new Response(Buffer.from(frame.bytes), {
@@ -219,7 +259,7 @@ export function gateway({
 					fingerprint,
 					count: held.count,
 					until: () => held.until,
-					live: () => photos.authorize(id, raw) === held,
+					live: () => photos.authorize(id, raw, true) === held,
 					removed: () => held.removed === true,
 				}
 				const token = issue(tickets, {
