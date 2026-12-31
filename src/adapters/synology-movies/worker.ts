@@ -1,3 +1,4 @@
+import { decoder } from './crop.ts'
 import { thumbnails } from './thumbnails.ts'
 import { resultStore } from './results.ts'
 import { albumProbe } from './album-probe.ts'
@@ -111,11 +112,20 @@ async function start(job?: Job, enable = false) {
 	const {
 		resolve,
 		photo,
+		crop,
 		thumbnails: batch,
-	} = library(binding, fetch, Date.now, undefined, results.get)
+	} = library(
+		binding,
+		fetch,
+		Date.now,
+		undefined,
+		results.get,
+		await decoder(workerData.ffmpeg),
+	)
 	const next = gateway({
 		resolve: priority(resolve),
 		photo: priority(photo),
+		crop,
 		async redeem(ticket) {
 			const response = await fetch(authority, {
 				method: 'POST',

@@ -66,7 +66,14 @@ export async function listen(
 	const { key, cert, pin } = saved ?? (await identity(host, signal))
 	signal?.throwIfAborted()
 	// Separate limits, so photo preloading cannot refuse a playing movie.
-	const active = { events: 0, photo: 0, movie: 0, book: 0, thumbnails: 0 }
+	const active = {
+		events: 0,
+		crop: 0,
+		photo: 0,
+		movie: 0,
+		book: 0,
+		thumbnails: 0,
+	}
 	const server = createServer(
 		{
 			key,
@@ -87,7 +94,9 @@ export async function listen(
 						? 'events'
 						: 'book'
 					: req.url === '/photo'
-						? 'photo'
+						? req.headers['x-photo-crop'] !== undefined
+							? 'crop'
+							: 'photo'
 						: 'movie'
 			if (
 				// Limit event streams by authenticated device so reconnects can replace a full slot.
