@@ -592,25 +592,44 @@ function reader(
 	): Promise<Movie> {
 		if (offset >= count) throw new PastEnd()
 		let position = offset
-		async function lookup() {
-			// Removing an earlier photo can put the previous last position
-			// beyond the new end. Still look for the exact same clip.
-			const [item] = await browse(album, position, 1).catch((error) => {
+		async function find(start: number, limit: number) {
+			// An earlier deletion can leave the old last position past the end.
+			const rows = await browse(album, start, limit).catch((error) => {
 				if (error instanceof PastEnd) return []
 				throw error
 			})
-			if (item?.fingerprint === fingerprint) return item
-			// Photos added or removed during playback move the clip in its album.
-			const start = Math.max(0, position - 50)
-			// The old count bounds the requested position, not the current
-			// location of the same clip. Never return a replacement item.
-			const nearby = await browse(album, start, 100)
-			const index = nearby.findIndex(
-				(near) => near?.fingerprint === fingerprint,
-			)
-			if (index < 0) throw Error()
+			const index = rows.findIndex((row) => row?.fingerprint === fingerprint)
+			if (index < 0) return
 			position = start + index
-			return nearby[index]!
+			return rows[index]!
+		}
+		async function lookup() {
+			const item = await find(position, 1)
+			if (item) return item
+			const start = Math.max(0, position - 50)
+			const nearby = await find(start, 100)
+			if (nearby) return nearby
+			// A bulk import or deletion before the film can move it by
+			// more than a page. Check the same distance from the new end
+			// without scanning an entire library for an unknown fingerprint.
+			if (!album.startsWith('f1ad0001')) {
+				const length =
+					album === teamAlbum
+						? (await query('SYNO.FotoTeam.Browse.Item', '1', 'count', {})).count
+						: (await select(album, 0)).count
+				if (
+					typeof length === 'number' &&
+					Number.isSafeInteger(length) &&
+					length > 0
+				) {
+					const shifted = Math.max(0, offset + length - count - 50)
+					if (shifted !== start) {
+						const moved = await find(shifted, 100)
+						if (moved) return moved
+					}
+				}
+			}
+			throw Error()
 		}
 		const unit = await lookup()
 		let verified = now()

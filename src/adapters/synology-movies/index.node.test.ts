@@ -342,6 +342,8 @@ test.each([true, false])(
 			const params = new URLSearchParams(String(options.body))
 			if (params.get('method') === 'me')
 				return Response.json({ success: true, data: { id: 6 } })
+			if (params.get('method') === 'count')
+				return Response.json({ success: true, data: { count: added + 1 } })
 			const at = Number(params.get('offset'))
 			const items = Array.from({ length: added }, () => ({ type: 'photo' }))
 			const list = params.get('api')?.endsWith('Album')
@@ -366,6 +368,9 @@ test.each([true, false])(
 			2,
 		)
 		added = 3
+		now += 15000
+		expect((await file.read(0, 0)).length).toBe(1)
+		added = 301
 		now += 15000
 		expect((await file.read(0, 0)).length).toBe(1)
 		// The old last position is now out of bounds.
