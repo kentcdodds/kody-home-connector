@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
 import { gateway } from './gateway.ts'
-import { library, opaque } from './library.ts'
+import { library, opaque, PastEnd } from './library.ts'
 import { movies } from './index.ts'
 import { defaultInterface } from './tls.ts'
 import { createTestHomeConnectorConfig } from '../../test-home-connector-config.ts'
@@ -390,7 +390,7 @@ test.each([true, false])(
 		}
 		removed = true
 		now += 15000
-		await expect(file.read(0, 0)).rejects.toThrow()
+		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 	},
 )
 

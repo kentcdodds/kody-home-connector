@@ -635,9 +635,10 @@ function reader(
 					}
 				}
 			}
-			throw Error()
 		}
-		const unit = await lookup()
+		const found = await lookup()
+		if (!found) throw Error()
+		const unit = found
 		let verified = now()
 		const quality =
 			['high', 'medium', 'low', 'orig_h264'].find((q) =>
@@ -647,7 +648,9 @@ function reader(
 		let [from, other] = scopes(unit)
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
-				await lookup()
+				// A verified film that is nowhere near its old places was removed.
+				// A failed request throws its own error and stays recoverable.
+				if (!(await lookup())) throw new PastEnd()
 				verified = now()
 			}
 			const target = new URL(endpoint)

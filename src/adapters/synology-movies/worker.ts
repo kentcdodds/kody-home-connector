@@ -98,6 +98,7 @@ async function stop() {
 		await new Promise<void>((resolve) => old.server.close(() => resolve()))
 	}
 }
+let journal: object | undefined
 async function start(job?: Job, enable = false) {
 	check(job)
 	if (!state?.binding || !state.authority) throw Error()
@@ -126,11 +127,14 @@ async function start(job?: Job, enable = false) {
 	await stop()
 	check(job)
 	const saved = localGrants(path + '.albums', sharedSecret, state.key)
-	const next: ReturnType<typeof gateway> = gateway({
+	// A refusal can arrive before startup finishes or while stopping. Only a
+	// replacement listener or a disabled pairing ends this one's right to save.
+	const writer = (journal = {})
+	const next = gateway({
 		journal: {
 			load: saved.load,
 			save(entries) {
-				if (service === next) saved.save(entries)
+				if (journal === writer) saved.save(entries)
 			},
 		},
 		resolve: priority(resolve),
@@ -230,6 +234,7 @@ async function command(
 ) {
 	check(job)
 	if (action === 'disable') {
+		journal = undefined
 		await stop()
 		await rm(path, { force: true })
 		await rm(path + '.albums', { force: true })
