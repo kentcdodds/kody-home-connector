@@ -94,6 +94,29 @@ keeps the lease and returns 204 once a new read checks the length. A cached
 photo can still answer until then. The viewer chooses the next positions to
 preload.
 
+## Local movie tickets
+
+Only issue a stills grant to a client authorized to read **both** stills and
+videos in its album. Treat it as a bearer capability. A compromised client can
+read that album within the grant window. The private listener accepts empty POST
+/ticket with the stills bearer, canonical X-Position and X-Clip, the
+64-character lowercase fingerprint from the media index. It accepts no path,
+host or album from the client. The fingerprint identifies content and is never
+sufficient for access. Keep port 9443 off the internet, including port forwards
+and reverse proxies. Clients must pin the provisioned SPKI. Origins, cookies,
+query parameters and non-private peers are rejected.
+
+The 204 response carries X-Ticket. Use it once within 15 seconds for /open. The
+resolver verifies album membership and clip identity through the existing
+read-only binding. Ticket, /open, /renew and range access share the original
+stills lease by reference. Each read checks again before returning bytes. A
+denial or removal invalidates the lease, including outstanding tickets. A
+stalled authority cannot extend access. Local streams idle out after 45 seconds.
+Renew before playback and at most 18 seconds apart while active or paused.
+Respect the shorter X-Lease-Ms remaining authorization returned by /renew.
+Discard expired playback bearers and acquire a fresh ticket. A restart loses all
+capabilities and requires a new authority grant.
+
 ## Parent album grants
 
 Only the configured grant authority should be allowed to call

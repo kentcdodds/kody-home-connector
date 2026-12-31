@@ -316,3 +316,105 @@ test('offline places keep small localities and leave out single sites', () => {
 		}),
 	).toBe('Aspen Grove, Utah')
 })
+
+test('local tickets are position scoped, single use, and expire with their stills lease', async () => {
+	let now = 0,
+		exchanges = 0
+	const clip = 'd'.repeat(64)
+	const service = gateway({
+		now: () => now,
+		async redeem() {
+			if (exchanges++) throw Error('offline')
+			return { kind: 'stills', album, count: 2, next: proof, until: 45000 }
+		},
+		async photo() {
+			return null
+		},
+		async resolve(a, i, f) {
+			expect([a, i, f]).toEqual([album, 1, clip])
+			return {
+				size: 1,
+				async read() {
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	const [grant] = await service.register(proof)
+	const call = (path: string, token: string, position = '1', stamp = clip) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'range' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + token,
+					'x-position': position,
+					'x-clip': stamp,
+					range: 'bytes=0-0',
+				},
+			}),
+		)
+	expect((await call('ticket', grant!, '2')).status).toBe(403)
+	expect((await call('ticket', grant!, '1', '')).status).toBe(403)
+	const issue = async () =>
+		(await call('ticket', grant!)).headers.get('x-ticket')!
+	const old = await issue()
+	now = 16000
+	expect((await call('open', old)).status).toBe(403)
+	const key = await issue()
+	const play = (await call('open', key)).headers.get('x-playback')!
+	expect((await call('open', key)).status).toBe(403)
+	expect((await call('ticket', play)).status).toBe(403)
+	expect((await call('renew', play)).status).toBe(204)
+	expect((await call('range', play)).status).toBe(206)
+	expect(exchanges).toBe(2)
+	now = 45000
+	expect((await call('range', play)).status).toBe(403)
+	expect((await call('ticket', grant!)).status).toBe(403)
+})
+
+test('an extend denial blocks a late video read and any outstanding ticket', async () => {
+	let now = 0,
+		grants = 0
+	const service = gateway({
+		now: () => now,
+		async redeem() {
+			if (grants++) return null
+			return { kind: 'stills', album, count: 1, next: proof, until: 45000 }
+		},
+		async photo() {
+			return null
+		},
+		async resolve() {
+			return {
+				size: 1,
+				async read() {
+					await new Promise((resolve) => setImmediate(resolve))
+					return new Uint8Array(1)
+				},
+			}
+		},
+	})
+	const [grant] = await service.register(proof)
+	const call = (path: string, token: string) =>
+		service.request(
+			new Request('https://localhost/' + path, {
+				method: path === 'range' ? 'GET' : 'POST',
+				headers: {
+					authorization: 'Bearer ' + token,
+					'x-position': '0',
+					'x-clip': 'a'.repeat(64),
+					range: 'bytes=0-0',
+				},
+			}),
+		)
+	const issue = async () =>
+		(await call('ticket', grant!)).headers.get('x-ticket')!
+	const play = (await call('open', await issue())).headers.get('x-playback')!
+	expect((await call('renew', play)).headers.get('x-lease-ms')).toBe('45000')
+	now = 14000
+	const outstanding = await issue()
+	now = 16000
+	expect((await call('range', play)).status).toBe(410)
+	expect((await call('open', outstanding)).status).toBe(403)
+	expect((await call('ticket', grant!)).status).toBe(403)
+})

@@ -132,7 +132,7 @@ export function stills(
 		pending.set(key, { result, holders })
 		return result
 	}
-	async function get(id: string, raw: string, videoStill: boolean) {
+	function authorize(id: string, raw: string) {
 		const lease = leases.get(id)
 		if (
 			!lease ||
@@ -142,6 +142,11 @@ export function stills(
 		)
 			return undefined
 		if (now() >= lease.checkAt) void renew(lease)
+		return lease
+	}
+	async function get(id: string, raw: string, videoStill: boolean) {
+		const lease = authorize(id, raw)
+		if (!lease) return undefined
 		try {
 			const frame = await load(lease, Number(raw), videoStill)
 			return now() < lease.until ? frame : undefined
@@ -151,5 +156,5 @@ export function stills(
 			return 'removed' as const
 		}
 	}
-	return { register, get }
+	return { register, get, authorize, revoke }
 }
