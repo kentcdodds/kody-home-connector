@@ -216,8 +216,11 @@ for (const team of [true, false])
 		status = 206
 		now += 15000
 		changed = true
-		expect((await file.read(0, 0)).length).toBe(1)
-		now += 60000
+		for (const pause of [0, 3600000, 15000, 15000]) {
+			now += pause
+			expect((await file.read(0, 0)).length).toBe(1)
+		}
+		now += 15000
 		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 		changed = false
 		removed = true
@@ -399,8 +402,11 @@ test.each([true, false])(
 		expect((await file.read(0, 0)).length).toBe(1)
 		removed = true
 		now += 15000
-		expect((await file.read(0, 0)).length).toBe(1)
-		now += 60000
+		for (const pause of [0, 3600000, 15000, 15000]) {
+			now += pause
+			expect((await file.read(0, 0)).length).toBe(1)
+		}
+		now += 15000
 		await expect(file.read(0, 0)).rejects.toBeInstanceOf(PastEnd)
 	},
 )

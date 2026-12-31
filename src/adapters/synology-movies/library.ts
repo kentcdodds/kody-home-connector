@@ -640,7 +640,7 @@ function reader(
 		if (!found) throw Error()
 		const unit = found
 		let verified = now()
-		let missed: number | undefined
+		let missed = 0
 		const quality =
 			['high', 'medium', 'low', 'orig_h264'].find((q) =>
 				unit.qualities.includes(q),
@@ -650,10 +650,11 @@ function reader(
 		async function read(start: number, end: number) {
 			if (now() - verified >= 15000) {
 				// The search is bounded and a thumbnail can be rebuilding, so one
-				// miss proves nothing. A minute of misses means it was removed.
+				// miss proves nothing. Five in a row, at least 15 seconds apart,
+				// mean it was removed. A pause does not count toward that.
 				// A lost share or a failed request still throws its own error.
-				if (await lookup()) missed = undefined
-				else if (now() - (missed ??= now()) >= 60000) throw new PastEnd()
+				if (await lookup()) missed = 0
+				else if (++missed >= 5) throw new PastEnd()
 				verified = now()
 			}
 			const target = new URL(endpoint)
