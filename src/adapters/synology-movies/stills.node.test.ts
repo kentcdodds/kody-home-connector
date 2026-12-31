@@ -688,6 +688,8 @@ test('stale photo and crop positions refresh while pinned ranges and paused rene
 		expect((await call('range', play)).status).toBe(206)
 		expect((await read(false)).status).toBe(shifted ? 403 : 204)
 		expect((await read(true)).status).toBe(shifted ? 403 : 200)
+		// A film reopens by fingerprint even while photo positions are stale.
+		expect((await call('ticket', grant!)).status).toBe(204)
 	}
 	revoked = true
 	now += 18000

@@ -377,6 +377,17 @@ test.each([true, false])(
 		added = 0
 		now += 15000
 		expect((await file.read(0, 0)).length).toBe(1)
+		// A ticket without a count still follows edits in both directions.
+		added = 200
+		const legacy = await library(binding, transport, () => now).resolve(
+			album,
+			200,
+			opaque('home.video.v1.' + album, 2, 'c'),
+		)
+		for (added of [245, 160]) {
+			now += 15000
+			expect((await legacy.read(0, 0)).length).toBe(1)
+		}
 		removed = true
 		now += 15000
 		await expect(file.read(0, 0)).rejects.toThrow()

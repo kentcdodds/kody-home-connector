@@ -609,10 +609,16 @@ function reader(
 			const start = Math.max(0, position - 50)
 			const nearby = await find(start, 100)
 			if (nearby) return nearby
+			// Later edits can also move it back toward the ticket's position.
+			const original = Math.max(0, offset - 50)
+			if (original !== start) {
+				const returned = await find(original, 100)
+				if (returned) return returned
+			}
 			// A bulk import or deletion before the film can move it by
 			// more than a page. Check the same distance from the new end
 			// without scanning an entire library for an unknown fingerprint.
-			if (!album.startsWith('f1ad0001')) {
+			if (count !== 1000000 && !album.startsWith('f1ad0001')) {
 				const length =
 					album === teamAlbum
 						? (await query('SYNO.FotoTeam.Browse.Item', '1', 'count', {})).count
@@ -623,7 +629,7 @@ function reader(
 					length > 0
 				) {
 					const shifted = Math.max(0, offset + length - count - 50)
-					if (shifted !== start) {
+					if (shifted !== start && shifted !== original) {
 						const moved = await find(shifted, 100)
 						if (moved) return moved
 					}

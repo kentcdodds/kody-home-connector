@@ -240,7 +240,7 @@ export function gateway({
 			if (pathname === '/ticket' && req.method === 'POST') {
 				const raw = req.headers.get('x-position') ?? ''
 				const fingerprint = req.headers.get('x-clip') ?? ''
-				const held = photos.authorize(id, raw)
+				const held = photos.authorize(id, raw, true)
 				if (
 					!held ||
 					!/^[a-f0-9]{64}$/.test(fingerprint) ||
