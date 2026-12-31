@@ -57,6 +57,7 @@ export function gateway({
 	resolve,
 	photo,
 	now = Date.now,
+	journal,
 }: {
 	redeem: (ticket: string) => Promise<Page | StillGrant | null>
 	photo?: ReturnType<typeof library>['photo']
@@ -67,11 +68,17 @@ export function gateway({
 		count?: number,
 	) => Promise<Movie>
 	now?: () => number
+	journal?: Parameters<typeof stills>[3]
 }) {
-	const photos = stills(photo, now, async (ticket) => {
-		const result = await redeem(ticket)
-		return result?.kind === 'extend' ? result : null
-	})
+	const photos = stills(
+		photo,
+		now,
+		async (ticket) => {
+			const result = await redeem(ticket)
+			return result?.kind === 'extend' ? result : null
+		},
+		journal,
+	)
 	const tickets = new Map<
 		string,
 		{ page: Lease; index: number; deadline: number; owner?: string }
@@ -257,7 +264,7 @@ export function gateway({
 				const token = issue(streams, {
 					page,
 					file,
-					deadline: now() + 4 * 3600000,
+					deadline: now() + ('live' in page ? 12 : 4) * 3600000,
 					idle: 'live' in page ? now() + 45000 : Infinity,
 				})
 				return new Response(null, {
@@ -287,7 +294,9 @@ export function gateway({
 						status: 204,
 						headers: {
 							...headers,
-							'X-Lease-Ms': String(Math.max(0, stream.page.until() - now())),
+							'X-Lease-Ms': String(
+								Math.min(45000, Math.max(0, stream.page.until() - now())),
+							),
 						},
 					})
 				}
@@ -319,6 +328,7 @@ export function gateway({
 			const bytes = await file.read(start, end)
 			if (bytes.length !== end - start + 1 || !(await check(stream.page))) {
 				streams.delete(id)
+				if ('live' in stream.page && stream.page.removed()) return gone()
 				return empty(410)
 			}
 			return new Response(Buffer.from(bytes), {
@@ -332,7 +342,9 @@ export function gateway({
 				},
 			})
 		} catch (error) {
-			streams.delete(id)
+			// A transient file read does not invalidate the authorized stream.
+			if (error instanceof MissingShare || error instanceof PastEnd)
+				streams.delete(id)
 			if (error instanceof MissingShare) {
 				photos.revoke(error instanceof MissingPairing ? undefined : album)
 				return gone()

@@ -16,6 +16,7 @@ import {
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import { encryptSecret, decryptSecret } from '../../storage/encrypted-secret.ts'
+import { localGrants } from './local-grants.ts'
 import { gateway } from './gateway.ts'
 import { library, opaque, type Binding } from './library.ts'
 import { bookshelf } from './books.ts'
@@ -113,7 +114,16 @@ async function start(job?: Job, enable = false) {
 		photo,
 		thumbnails: batch,
 	} = library(binding, fetch, Date.now, undefined, results.get)
-	const next = gateway({
+	await stop()
+	check(job)
+	const saved = localGrants(path + '.albums', sharedSecret, state.key)
+	const next: ReturnType<typeof gateway> = gateway({
+		journal: {
+			load: saved.load,
+			save(entries) {
+				if (service === next) saved.save(entries)
+			},
+		},
 		resolve: priority(resolve),
 		photo: priority(photo),
 		async redeem(ticket) {
@@ -121,8 +131,21 @@ async function start(job?: Job, enable = false) {
 				method: 'POST',
 				redirect: 'error',
 				signal: AbortSignal.timeout(2000),
-				headers: { 'x-home-album-read': ticket },
+				headers: { 'x-home-album-read': ticket, 'x-home-local-lease': '1' },
 			})
+			// Only an explicit refusal invalidates a local grant. Proxies,
+			// overload and an older authority can return other error statuses.
+			if (ticket.startsWith('hc1_')) {
+				if (response.status === 410) return null
+				if (
+					response.status !== 200 ||
+					!response.headers.get('content-type')?.startsWith('application/json')
+				)
+					throw Error()
+				const status = await response.json()
+				if (status?.kind !== 'extend' || status.next !== ticket) throw Error()
+				return status
+			}
 			if (response.status >= 500) throw Error()
 			if (
 				response.status !== 200 ||
@@ -132,8 +155,6 @@ async function start(job?: Job, enable = false) {
 			return response.json()
 		},
 	})
-	check(job)
-	await stop()
 	check(job)
 	if (!state.tls)
 		await save(
@@ -201,6 +222,8 @@ async function command(
 	if (action === 'disable') {
 		await stop()
 		await rm(path, { force: true })
+		await rm(path + '.albums', { force: true })
+		await rm(path + '.albums.new', { force: true })
 		await rm(path + '.books', { force: true, recursive: true })
 		await results.clear()
 		// The recipient belongs to this pairing and must not outlive it.

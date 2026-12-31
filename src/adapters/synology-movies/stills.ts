@@ -1,3 +1,4 @@
+import type { localGrants } from './local-grants.ts'
 import { MissingPairing, MissingShare, type library } from './library.ts'
 
 export type StillGrant = {
@@ -17,6 +18,7 @@ export function stills(
 	read: Read | undefined,
 	now: () => number,
 	redeem: (ticket: string) => Promise<StillGrant | null>,
+	journal?: ReturnType<typeof localGrants>,
 ) {
 	const leases = new Map<string, Lease>()
 	const cache = new Map<string, { frame: Frame; until: number }>()
@@ -44,7 +46,7 @@ export function stills(
 			Number.isSafeInteger(g.count) &&
 			g.count > 0 &&
 			g.count <= 1000000 &&
-			/^hr1_[a-f0-9]{64}$/.test(g.next) &&
+			/^h[rc]1_[a-f0-9]{64}$/.test(g.next) &&
 			Number.isSafeInteger(g.until) &&
 			g.until > now()
 		)
@@ -53,18 +55,39 @@ export function stills(
 	function lease(g: StillGrant): Lease {
 		return {
 			...g,
-			until: Math.min(g.until, now() + 45000),
+			until: Math.min(
+				g.until,
+				now() + (g.next.startsWith('hc1_') ? 12 * 3600000 : 45000),
+			),
 			checkAt: now() + 15000,
 		}
+	}
+	for (const [id, g] of journal?.load() ?? []) {
+		if (
+			leases.size < 256 &&
+			/^[a-f0-9]{64}$/.test(id) &&
+			valid(g) &&
+			g.next.startsWith('hc1_')
+		)
+			leases.set(id, { ...lease(g), checkAt: now() })
+	}
+	function persist() {
+		journal?.save(
+			[...leases].filter(
+				([, g]) => g.until > now() && g.next.startsWith('hc1_'),
+			),
+		)
 	}
 	function register(id: string, g: StillGrant) {
 		for (const [key, value] of leases)
 			if (value.until <= now()) leases.delete(key)
 		if (!read || leases.size >= 256 || !valid(g)) throw Error()
 		leases.set(id, lease(g))
+		if (g.next.startsWith('hc1_')) persist()
 	}
 	async function renew(held: Lease) {
 		const deadline = held.until
+		const local = held.next.startsWith('hc1_')
 		held.checkAt = deadline
 		try {
 			const g = await redeem(held.next)
@@ -77,11 +100,15 @@ export function stills(
 				g.album !== held.album ||
 				g.count !== held.count ||
 				now() >= deadline
-			)
+			) {
 				held.until = 0
-			else Object.assign(held, lease(g))
+				held.removed = local
+			} else Object.assign(held, lease(g))
+			if (local && held.until !== deadline) persist()
 		} catch {
-			/* An indeterminate exchange cannot extend or replay this proof. */
+			// Only a read-only status handle is repeatable. A lost one-use
+			// exchange still expires at its original short deadline.
+			if (local) held.checkAt = now() + 15000
 		}
 	}
 	function drop(key: string) {
@@ -95,6 +122,7 @@ export function stills(
 				held.until = 0
 				held.removed = true
 			}
+		persist()
 		for (const key of cache.keys())
 			if (!album || key.startsWith(album + ':')) drop(key)
 	}
@@ -149,7 +177,8 @@ export function stills(
 	}
 	async function get(id: string, raw: string, videoStill: boolean) {
 		const lease = authorize(id, raw)
-		if (!lease) return undefined
+		if (!lease)
+			return leases.get(id)?.removed ? ('removed' as const) : undefined
 		try {
 			const frame = await load(lease, Number(raw), videoStill)
 			return now() < lease.until ? frame : undefined
