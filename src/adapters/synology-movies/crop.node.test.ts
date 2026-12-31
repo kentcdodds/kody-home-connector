@@ -2,7 +2,10 @@ import { test, expect } from 'vitest'
 import { spawnSync, execFileSync } from 'node:child_process'
 import { gateway } from './gateway.ts'
 import { library, opaque } from './library.ts'
-import { rectangle, region } from './crop.ts'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { decoder, rectangle, region } from './crop.ts'
 import { clean } from './jpeg.ts'
 
 const available = spawnSync('ffmpeg', ['-version']).status === 0
@@ -332,3 +335,169 @@ test('lease expiry during a crop discards the response', async () => {
 	finish.resolve()
 	expect((await pending).status).toBe(403)
 })
+
+test.skipIf(!available)(
+	'motion and multi-picture JPEGs crop only the primary frame',
+	async () => {
+		const primary = execFileSync(
+			'ffmpeg',
+			[
+				'-loglevel',
+				'error',
+				'-f',
+				'lavfi',
+				'-i',
+				'testsrc2=s=4000x3000',
+				'-vf',
+				'noise=alls=24:allf=u',
+				'-frames:v',
+				'1',
+				'-threads',
+				'1',
+				'-q:v',
+				'3',
+				'-c:v',
+				'mjpeg',
+				'-f',
+				'image2pipe',
+				'pipe:1',
+			],
+			{ maxBuffer: 16000000 },
+		)
+		expect(primary.length).toBeGreaterThan(2000000)
+		const crop = options('0,0,40000,32000')
+		async function read(tail: Buffer) {
+			let offset = 0
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(primary)
+				},
+				pull(controller) {
+					if (offset === tail.length) return controller.close()
+					const end = Math.min(offset + 65536, tail.length)
+					controller.enqueue(tail.subarray(offset, end))
+					offset = end
+				},
+			})
+			return region(body, 'jpeg_pipe', crop, 'ffmpeg')
+		}
+		const expected = await read(Buffer.alloc(0))
+		expect(dimensions(expected)).toEqual([160, 96])
+		for (const tail of [
+			primary,
+			picture(),
+			Buffer.alloc(2 << 20, 123),
+			Buffer.alloc(4 << 20, 42),
+			Buffer.alloc(8 << 20, 42),
+			Buffer.concat([picture(), Buffer.alloc(16 << 20, 42)]),
+		]) {
+			expect(Buffer.compare(await read(tail), expected)).toBe(0)
+		}
+	},
+	15000,
+)
+
+test.skipIf(!available)(
+	'transparent and half-transparent PNG colors blend onto the black viewer background',
+	async () => {
+		const rgba = Buffer.alloc(96 * 32 * 4)
+		for (let i = 0; i < 96 * 32; i++) {
+			const stripe = Math.floor((i % 96) / 32)
+			rgba.set(
+				stripe === 2 ? [0, 0, 255, 255] : [255, 0, 0, stripe * 128],
+				i * 4,
+			)
+		}
+		const png = convert(
+			rgba,
+			['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '96x32'],
+			['-c:v', 'png', '-f', 'image2pipe'],
+		)
+		const result = await region(
+			new Response(new Uint8Array(png)).body!,
+			'png_pipe',
+			options(whole),
+			'ffmpeg',
+		)
+		const rgb = convert(
+			Buffer.from(result),
+			[],
+			['-pix_fmt', 'rgb24', '-f', 'rawvideo'],
+		)
+		for (const [stripe, color] of [
+			[0, 0, 0],
+			[128, 0, 0],
+			[0, 0, 255],
+		].entries()) {
+			for (const [c, target] of color.entries())
+				expect(Math.abs(rgb[3 * (stripe * 32 + 16) + c] - target)).toBeLessThan(
+					6,
+				)
+		}
+	},
+)
+
+test.skipIf(!available || process.platform === 'win32')(
+	'probe refuses a decoder that lists MJPEG but ignores EXIF',
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), 'orientation-'))
+		try {
+			const binary = join(dir, 'ffmpeg')
+			await writeFile(binary, '#!/bin/sh\nexec ffmpeg -noautorotate "$@"\n', {
+				mode: 0o700,
+			})
+			expect((await decoder('ffmpeg')).formats.has('jpeg_pipe')).toBe(true)
+			const { formats } = await decoder(binary)
+			expect(formats.has('png_pipe')).toBe(true)
+			expect(formats.has('jpeg_pipe')).toBe(false)
+		} finally {
+			await rm(dir, { recursive: true, force: true })
+		}
+	},
+)
+test.skipIf(!available || process.platform === 'win32')(
+	'early stdin close cancels the download and still requires a complete JPEG and success',
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), 'one-frame-'))
+		try {
+			const binary = join(dir, 'decode')
+			const jpeg = picture()
+			const read = async (status: number, output: Buffer) => {
+				await writeFile(
+					binary,
+					'#!/bin/sh\nexec 0<&-\ncat "$0.jpg"\nexit ' + status + '\n',
+					{ mode: 0o700 },
+				)
+				await writeFile(binary + '.jpg', output)
+				let cancelled = false
+				const body = new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(jpeg)
+					},
+					pull(controller) {
+						controller.enqueue(Buffer.alloc(65536))
+					},
+					cancel() {
+						cancelled = true
+					},
+				})
+				const result = await region(body, 'jpeg_pipe', options(whole), binary)
+				expect(cancelled).toBe(true)
+				return result
+			}
+			expect(Buffer.compare(await read(0, jpeg), clean(jpeg))).toBe(0)
+			await expect(read(1, jpeg)).rejects.toThrow()
+			await expect(read(0, jpeg.subarray(0, -2))).rejects.toThrow()
+			const broken = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.error(Error('lost download'))
+				},
+			})
+			await expect(
+				region(broken, 'jpeg_pipe', options(whole), binary),
+			).rejects.toThrow('lost download')
+		} finally {
+			await rm(dir, { recursive: true, force: true })
+		}
+	},
+)

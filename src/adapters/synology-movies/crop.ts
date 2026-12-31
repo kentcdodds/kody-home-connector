@@ -75,7 +75,8 @@ export async function decoder(ffmpeg: string): Promise<Decoder> {
 		)
 		const has = (name: string) =>
 			stdout.split('\n').some((row) => row.trim().split(/\s+/)[1] === name)
-		if (has('mjpeg')) formats.add('jpeg_pipe')
+		if (has('mjpeg') && (await rotatesJpeg(ffmpeg).catch(() => false)))
+			formats.add('jpeg_pipe')
 		if (has('png')) formats.add('png_pipe')
 		const major = Number(/ffmpeg version (\d+)/.exec(stderr)?.[1])
 		if (
@@ -91,9 +92,64 @@ export async function decoder(ffmpeg: string): Promise<Decoder> {
 	return { ffmpeg, formats }
 }
 
+// Older builds list MJPEG but ignore EXIF. Run a quarter-turn through
+// the real input and crop path before offering upright coordinates.
+async function rotatesJpeg(ffmpeg: string) {
+	const { stdout } = await promisify(execFile)(
+		ffmpeg,
+		[
+			'-nostdin',
+			'-loglevel',
+			'error',
+			'-f',
+			'lavfi',
+			'-i',
+			'color=s=32x16',
+			'-frames:v',
+			'1',
+			'-threads',
+			'1',
+			'-c:v',
+			'mjpeg',
+			'-f',
+			'image2pipe',
+			'pipe:1',
+		],
+		{
+			encoding: 'buffer',
+			timeout: 1500,
+			killSignal: 'SIGKILL',
+			maxBuffer: 65536,
+		},
+	)
+	// Little-endian EXIF with a single Orientation (6) entry.
+	const tag = Buffer.from(
+		'ffe1002245786966000049492a0008000000010012010300010000000600000000000000',
+		'hex',
+	)
+	const input = Buffer.concat([stdout.subarray(0, 2), tag, stdout.subarray(2)])
+	const output = Buffer.from(
+		await region(
+			new Response(input).body!,
+			'jpeg_pipe',
+			{
+				...rectangle('0'.repeat(64) + ',0,0,500000,500000')!,
+				signal: AbortSignal.timeout(1500),
+			},
+			ffmpeg,
+		),
+	)
+	const frame = output.indexOf(Buffer.from([255, 192]))
+	return (
+		frame >= 0 &&
+		output.readUInt16BE(frame + 7) === 8 &&
+		output.readUInt16BE(frame + 5) === 16
+	)
+}
+
 // ffmpeg autorotates before user filters. Round both edges independently,
 // retaining one pixel even at the extreme edge of a subpixel request.
-function filters({ left, top, right, bottom }: Crop) {
+function filters({ left, top, right, bottom }: Crop, format: Format) {
 	function axis(size: string, start: number, end: number) {
 		const origin = `min(${size}-1,round(${size}*${start}/1000000))`
 		return { origin, length: `max(1,round(${size}*${end}/1000000)-${origin})` }
@@ -101,7 +157,13 @@ function filters({ left, top, right, bottom }: Crop) {
 	const x = axis('iw', left, right)
 	const y = axis('ih', top, bottom)
 	const scale = 'min(1,min(1920/iw,1080/ih))'
-	return `crop='${x.length}':'${y.length}':'${x.origin}':'${y.origin}':exact=1,scale='max(1,round(iw*${scale}))':'max(1,round(ih*${scale}))',setsar=1`
+	// Composite on the viewer's black background before resampling so
+	// invisible RGB values cannot bleed into adjacent visible pixels.
+	const matte =
+		format === 'png_pipe'
+			? 'format=gbrap,premultiply=inplace=1:planes=7,format=gbrp,'
+			: ''
+	return `crop='${x.length}':'${y.length}':'${x.origin}':'${y.origin}':exact=1,${matte}scale='max(1,round(iw*${scale}))':'max(1,round(ih*${scale}))',setsar=1`
 }
 
 // A tiled HEIC needs random access to assemble the primary image. On
@@ -122,7 +184,7 @@ async function scratch() {
 
 async function consume(
 	reader: ReadableStreamDefaultReader<Uint8Array>,
-	write: (value: Uint8Array, offset: number) => Promise<void>,
+	write: (value: Uint8Array, offset: number) => Promise<boolean>,
 	signal: AbortSignal,
 ) {
 	let total = 0
@@ -131,7 +193,7 @@ async function consume(
 		const { done, value } = await reader.read()
 		if (done) return
 		if (total + value.length > maxBytes) throw Error()
-		await write(value, total)
+		if (!(await write(value, total))) return
 		total += value.length
 	}
 }
@@ -165,6 +227,7 @@ export async function region(
 						offset,
 					)
 					if (bytesWritten !== value.length) throw Error()
+					return true
 				},
 				signal,
 			)
@@ -209,7 +272,7 @@ async function decode(
 		'-sn',
 		'-dn',
 		'-filter_complex',
-		filters(crop),
+		filters(crop, format),
 		'-map_metadata',
 		'-1',
 		'-threads',
@@ -254,20 +317,25 @@ async function decode(
 		if (size > 2000000) abort()
 		else chunks.push(chunk)
 	})
-	child.stdin!.on('error', () => {})
+	// -frames:v 1 may close stdin while a motion clip or gain map is
+	// still arriving. Stop feeding the pipe and judge the primary frame
+	// by process status and the complete JPEG below. Read errors still fail.
+	const input = child.stdin!
+	input.on('error', () => {})
+	child.once('close', () => {
+		void reader.cancel().catch(() => {})
+	})
 	try {
 		if (fd === undefined)
 			await consume(
 				reader,
 				(value) =>
-					new Promise<void>((resolve, reject) =>
-						child.stdin!.write(value, (error) =>
-							error ? reject(error) : resolve(),
-						),
-					),
+					new Promise<boolean>((resolve) => {
+						input.write(value, (error) => resolve(!error))
+					}),
 				signal,
 			)
-		child.stdin!.end()
+		input.end()
 		if ((await close) !== 0 || size > 2000000) throw Error()
 		signal.throwIfAborted()
 		return clean(Buffer.concat(chunks), 1920)
