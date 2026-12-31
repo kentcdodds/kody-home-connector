@@ -65,7 +65,7 @@ export function gateway({
 	})
 	const tickets = new Map<
 		string,
-		{ page: Lease; index: number; deadline: number }
+		{ page: Lease; index: number; deadline: number; owner?: string }
 	>()
 	const streams = new Map<
 		string,
@@ -191,6 +191,10 @@ export function gateway({
 					tickets.size >= 4096
 				)
 					return empty(403)
+				// One reader's unused tickets cannot crowd out other readers.
+				let unused = 0
+				for (const ticket of tickets.values())
+					if (ticket.owner === id && ++unused >= 64) return empty(429)
 				// Retain the original lease by identity. A renewal shares its deadline,
 				// a revocation kills every ticket and stream, even during a read.
 				const page: Local = {
@@ -204,7 +208,9 @@ export function gateway({
 				const token = issue(tickets, {
 					page,
 					index: 0,
-					deadline: Math.min(held.until, now() + 15000),
+					owner: id,
+					// The shared lease is checked again when the ticket is used.
+					deadline: now() + 15000,
 				})
 				return new Response(null, {
 					status: 204,

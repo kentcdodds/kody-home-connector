@@ -367,6 +367,8 @@ test('local tickets are position scoped, single use, and expire with their still
 	expect((await call('renew', play)).status).toBe(204)
 	expect((await call('range', play)).status).toBe(206)
 	expect(exchanges).toBe(2)
+	for (let i = 0; i < 64; i++) expect(await issue()).toBeTruthy()
+	expect((await call('ticket', grant!)).status).toBe(429)
 	now = 45000
 	expect((await call('range', play)).status).toBe(403)
 	expect((await call('ticket', grant!)).status).toBe(403)
