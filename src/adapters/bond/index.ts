@@ -1050,16 +1050,23 @@ export function createBondAdapter(input: {
 		) {
 			throw new Error('Expected 1 to 32 distinct Bond device IDs.')
 		}
-		const deadline = Date.now() + 2000
-		let networkError: unknown
+		const queuedUntil = Date.now() + 2000
+		let deadline = 0
 		const bridge = await requireAdoptedBridge(bridgeId)
 		const token = await requireToken(bridge)
 		return withTrackedBondBridgeRequest({
 			bridge,
 			operation: 'read shade positions',
 			request: async (baseUrl) => {
-				if (Date.now() >= deadline)
-					throw networkError ?? new Error('Shade read expired in queue.')
+				// The scan budget starts with the first address and covers the
+				// fallback. Time spent in the queue never counts as an outage.
+				if (!deadline) {
+					if (Date.now() >= queuedUntil)
+						throw new Error('Shade read expired in queue.')
+					deadline = Date.now() + 2000
+				}
+				let networkError: unknown
+				let authError: unknown
 				const positions = deviceIds.map((deviceId) => ({
 					deviceId,
 					position: null as number | null,
@@ -1077,7 +1084,9 @@ export function createBondAdapter(input: {
 								baseUrl,
 								token,
 								deviceId: item.deviceId,
-								timeoutMs: Math.min(450, remaining),
+								// Until the address answers, allow a slow bridge longer.
+								// Both addresses still fit in the scan budget.
+								timeoutMs: Math.min(received ? 450 : 900, remaining),
 							})
 							received = true
 							const value = state?.['position']
@@ -1100,6 +1109,15 @@ export function createBondAdapter(input: {
 								item.position = value
 							}
 						} catch (error) {
+							// Every device shares one token, so a rejected token
+							// belongs to the bridge rather than to this device.
+							if (
+								error instanceof Error &&
+								error.message.startsWith('Bond HTTP 401 ')
+							) {
+								authError = error
+								stop = true
+							}
 							// Even an HTTP error confirms reachability. Only retry a
 							// different address when the entire bridge was unreachable.
 							if (
@@ -1107,7 +1125,11 @@ export function createBondAdapter(input: {
 								error.message.startsWith('Bond HTTP ')
 							)
 								received = true
-							else if (isBondNetworkFailure(error)) networkError = error
+							else if (isBondNetworkFailure(error)) {
+								networkError = error
+								// Leave the remaining budget for the fallback address.
+								if (!received) return
+							}
 							// Do not continue a burst against a rate-limited bridge.
 							if (
 								error instanceof Error &&
@@ -1119,6 +1141,7 @@ export function createBondAdapter(input: {
 					}
 				}
 				await Promise.all([worker(), worker()])
+				if (authError) throw authError
 				// Preserve normal bridge outage handling and persisted cooldown.
 				if (!received && networkError) throw networkError
 				return { positions }

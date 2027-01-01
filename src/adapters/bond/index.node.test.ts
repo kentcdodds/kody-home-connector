@@ -1670,3 +1670,78 @@ test('a shade batch shares bridge pacing, bounds concurrent GETs and keeps each 
 		await storage.close()
 	}
 })
+
+test('bond shade batches reach the fallback address and report a rejected token without a cooldown', async () => {
+	const config = createConfig()
+	const storage = await createHomeConnectorStorage(config)
+	const bond = createBondAdapter({ config, state: createAppState(), storage })
+	const previousFetch = globalThis.fetch
+	try {
+		await upsertDiscoveredBondBridges(storage, config.homeConnectorId, [
+			{
+				bridgeId: 'BONDTEST',
+				bondid: 'BONDTEST',
+				instanceName: 'Test',
+				host: 'primary.invalid',
+				port: 80,
+				address: '192.0.2.1',
+				model: null,
+				fwVer: null,
+				lastSeenAt: new Date().toISOString(),
+				rawDiscovery: { address: '192.0.2.1' },
+			},
+		])
+		await adoptBondBridge(storage, config.homeConnectorId, 'BONDTEST')
+		await bond.setToken('BONDTEST', 'fixture')
+		vi.useFakeTimers()
+		const calls: Array<string> = []
+		let rejectToken = false
+		globalThis.fetch = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input)
+				calls.push(url)
+				if (url.startsWith('http://primary.invalid'))
+					return await new Promise<Response>((_, reject) => {
+						init?.signal?.addEventListener('abort', () =>
+							reject(init.signal!.reason),
+						)
+						// The platform timeout signal does not follow fake timers.
+						setTimeout(
+							() => reject(new DOMException('Timed out', 'TimeoutError')),
+							900,
+						)
+					})
+				await new Promise((resolve) => setTimeout(resolve, 20))
+				if (rejectToken)
+					return Response.json({ message: 'unauthorized' }, { status: 401 })
+				return Response.json({ position: 50 })
+			},
+		) as typeof fetch
+		const ids = Array.from({ length: 19 }, (_, i) => 'd' + String(i))
+		const batch = bond.getShadePositions(undefined, ids)
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await batch).positions).toEqual(
+			ids.map((deviceId) => ({ deviceId, position: 50 })),
+		)
+		expect(calls.filter((url) => url.includes('primary'))).toHaveLength(2)
+
+		rejectToken = true
+		calls.length = 0
+		const rejected = expect(
+			bond.getShadePositions(undefined, ids),
+		).rejects.toThrow('Bond HTTP 401')
+		await vi.advanceTimersByTimeAsync(3000)
+		await rejected
+		expect(calls.filter((url) => url.includes('192.0.2.1'))).toHaveLength(2)
+
+		// Neither problem opened the bridge cooldown.
+		rejectToken = false
+		const next = bond.getShadePositions(undefined, ['d0'])
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await next).positions).toEqual([{ deviceId: 'd0', position: 50 }])
+	} finally {
+		vi.useRealTimers()
+		globalThis.fetch = previousFetch
+		await storage.close()
+	}
+})
