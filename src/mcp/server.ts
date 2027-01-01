@@ -2059,6 +2059,14 @@ export function createHomeConnectorMcpServer(input: {
 			...buildToolInputSchema({
 				processorId: z.string().min(1),
 				scope: z.literal('office').optional(),
+				zoneIds: z
+					.array(z.string().regex(/^[0-9]{1,16}$/))
+					.min(1)
+					.max(64)
+					.optional()
+					.describe(
+						'Read fresh zone levels and area paths for these IDs only. Skips control stations and buttons. IDs the processor no longer lists are in missingZoneIds. Omit scope.',
+					),
 			}),
 			annotations: {
 				readOnlyHint: true,
@@ -2068,13 +2076,17 @@ export function createHomeConnectorMcpServer(input: {
 			return await handleExpectedLutronError(async () => {
 				const processorId = String(args['processorId'] ?? '')
 				if (args['scope'] === 'office') {
-					const office = lutron.officeInventory(processorId)
+					if (args['zoneIds']) throw Error('Choose scope or zoneIds')
+					const office = await lutron.officeInventory(processorId)
 					return {
 						content: [{ type: 'text', text: 'Office lighting subscription' }],
 						structuredContent: office,
 					}
 				}
-				const result = await lutron.getInventory(processorId)
+				const result = await lutron.getInventory(
+					processorId,
+					args['zoneIds'] as string[] | undefined,
+				)
 				return {
 					content: [
 						{

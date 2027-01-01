@@ -343,6 +343,7 @@ type LutronCredentials = {
 type LeapClient = {
 	login(credentials: LutronCredentials): Promise<void>
 	read(url: string): Promise<LeapResponse>
+	readMany?(urls: string[]): Promise<LeapResponse[]>
 	create(url: string, body: Record<string, unknown>): Promise<LeapResponse>
 	close(): Promise<void>
 }
@@ -393,6 +394,8 @@ function setPendingBuffer(socket: TLSSocket, buffer: Buffer) {
 }
 
 function readNextLine(socket: TLSSocket, timeout = LEAP_SOCKET_TIMEOUT_MS) {
+	if (socket.destroyed)
+		return Promise.reject(new Error('LEAP connection closed'))
 	return new Promise<string>((resolve, reject) => {
 		let buffer = pendingLeapBuffers.get(socket) ?? Buffer.alloc(0)
 		const initialNewlineIndex = buffer.indexOf(0x0a)
@@ -517,6 +520,46 @@ function assertSuccessfulResponse(response: LeapResponse, action: string) {
 	})
 }
 
+// Only one consumer reads the stream. Match replies by ClientTag, never by
+// arrival order. An incomplete or ambiguous scan must not return earlier levels.
+const batchSize = 6
+async function readBatch(socket: TLSSocket, urls: string[]) {
+	const results: LeapResponse[] = []
+	for (let offset = 0; offset < urls.length; offset += batchSize) {
+		const tags = new Map<string, number>()
+		const requests = urls
+			.slice(offset, offset + batchSize)
+			.map((url, index) => {
+				const tag = randomUUID()
+				tags.set(tag, offset + index)
+				return JSON.stringify({
+					CommuniqueType: 'ReadRequest',
+					Header: { ClientTag: tag, Url: url },
+				})
+			})
+		if (socket.destroyed) throw Error('LEAP connection closed')
+		socket.write(requests.join('\n') + '\n')
+		while (tags.size) {
+			const line = await readNextLine(socket, 3000)
+			if (!line || socket.destroyed)
+				throw Error('LEAP connection closed during inventory')
+			const response = JSON.parse(line) as LeapResponse
+			const tag = response.Header?.ClientTag
+			const index = tag ? tags.get(tag) : undefined
+			if (
+				!tag ||
+				index === undefined ||
+				response.CommuniqueType !== 'ReadResponse' ||
+				(response.Header?.Url && response.Header.Url !== urls[index])
+			)
+				throw Error('Unexpected LEAP inventory response')
+			tags.delete(tag)
+			results[index] = response
+		}
+	}
+	return results
+}
+
 export async function createLutronLeapClient(
 	processor: Pick<LutronPersistedProcessor, 'host' | 'address' | 'leapPort'>,
 ): Promise<LeapClient> {
@@ -526,6 +569,7 @@ export async function createLutronLeapClient(
 		host: connectionHost,
 		port: processor.leapPort,
 	})
+	socket.on('error', () => socket.destroy())
 
 	return {
 		async login(credentials) {
@@ -542,6 +586,7 @@ export async function createLutronLeapClient(
 			})
 			assertSuccessfulResponse(response, 'login')
 		},
+		readMany: (urls) => readBatch(socket, urls),
 		async read(url) {
 			return await sendLeapMessage(socket, {
 				communiqueType: 'ReadRequest',
@@ -556,6 +601,7 @@ export async function createLutronLeapClient(
 			})
 		},
 		async close() {
+			if (socket.destroyed) return
 			await new Promise<void>((resolve) => {
 				socket.end(() => resolve())
 			})
@@ -663,9 +709,17 @@ async function fetchLedState(client: LeapClient, ledHref: string | null) {
 	return mapLedState(response)
 }
 
+async function readGroup(client: LeapClient, urls: string[]) {
+	if (client.readMany) return client.readMany(urls)
+	const results: LeapResponse[] = []
+	for (const url of urls) results.push(await client.read(url))
+	return results
+}
+
 async function buildAreaTree(
 	client: LeapClient,
 	processorId: string,
+	batched = false,
 ): Promise<Array<LutronArea>> {
 	const rootResponse = await client.read('/area/rootarea')
 	assertSuccessfulResponse(rootResponse, 'root area read')
@@ -698,32 +752,40 @@ async function buildAreaTree(
 	]
 
 	while (queue.length > 0) {
-		const current = queue.shift()!.area
-		areas.set(current.areaId, current)
-		const response = await client.read(`${current.href}/childarea/summary`)
-		if (isNoContent(response)) continue
-		assertSuccessfulResponse(response, `${current.href} child area read`)
-		const summaries =
-			(response.Body?.['AreaSummaries'] as
-				| Array<Record<string, unknown>>
-				| undefined) ?? []
+		const group = queue.splice(0, batched ? batchSize : 1)
+		const urls = group.map(({ area }) => area.href + '/childarea/summary')
+		const replies = batched
+			? await readGroup(client, urls)
+			: [await client.read(urls[0]!)]
+		for (const [index, { area: current }] of group.entries()) {
+			if (batched && areas.has(current.areaId))
+				throw Error('Duplicate LEAP area')
+			areas.set(current.areaId, current)
+			const response = replies[index]!
+			if (isNoContent(response)) continue
+			assertSuccessfulResponse(response, `${current.href} child area read`)
+			const summaries =
+				(response.Body?.['AreaSummaries'] as
+					| Array<Record<string, unknown>>
+					| undefined) ?? []
 
-		for (const summary of summaries) {
-			if (typeof summary['href'] !== 'string') continue
-			const childId = extractResourceId(summary['href'])
-			const childName =
-				typeof summary['Name'] === 'string' ? summary['Name'] : childId
-			const childArea: LutronArea = {
-				processorId,
-				areaId: childId,
-				href: summary['href'],
-				name: childName,
-				parentHref: current.href,
-				parentAreaId: current.areaId,
-				isLeaf: Boolean(summary['IsLeaf']),
-				path: normalizeAreaPath([...current.path, childName]),
+			for (const summary of summaries) {
+				if (typeof summary['href'] !== 'string') continue
+				const childId = extractResourceId(summary['href'])
+				const childName =
+					typeof summary['Name'] === 'string' ? summary['Name'] : childId
+				const childArea: LutronArea = {
+					processorId,
+					areaId: childId,
+					href: summary['href'],
+					name: childName,
+					parentHref: current.href,
+					parentAreaId: current.areaId,
+					isLeaf: Boolean(summary['IsLeaf']),
+					path: normalizeAreaPath([...current.path, childName]),
+				}
+				queue.push({ area: childArea })
 			}
-			queue.push({ area: childArea })
 		}
 	}
 
@@ -736,11 +798,20 @@ async function buildZones(
 	client: LeapClient,
 	processorId: string,
 	areas: Array<LutronArea>,
+	selected?: Set<string>,
 ): Promise<Array<LutronZone>> {
 	const zones: Array<LutronZone> = []
 
-	for (const area of areas) {
-		const response = await client.read(`${area.href}/associatedzone`)
+	const batches =
+		selected && client.readMany
+			? await client.readMany(
+					areas.map((area) => area.href + '/associatedzone'),
+				)
+			: undefined
+	for (const [index, area] of areas.entries()) {
+		const response = batches
+			? batches[index]!
+			: await client.read(area.href + '/associatedzone')
 		if (isNoContent(response)) continue
 		assertSuccessfulResponse(response, `${area.href} associated zone read`)
 		const entries =
@@ -750,8 +821,12 @@ async function buildZones(
 
 		for (const zone of entries) {
 			if (typeof zone['href'] !== 'string') continue
-			const statusResponse = await client.read(`${zone['href']}/status`)
-			assertSuccessfulResponse(statusResponse, `${zone['href']} status read`)
+			if (selected && !selected.has(extractResourceId(zone['href']))) continue
+			const statusResponse = selected
+				? null
+				: await client.read(zone['href'] + '/status')
+			if (statusResponse)
+				assertSuccessfulResponse(statusResponse, zone['href'] + ' status read')
 			zones.push({
 				processorId,
 				areaId: area.areaId,
@@ -785,11 +860,30 @@ async function buildZones(
 					: [],
 				sortOrder:
 					typeof zone['SortOrder'] === 'number' ? zone['SortOrder'] : null,
-				status: mapZoneStatus(statusResponse),
+				status: statusResponse ? mapZoneStatus(statusResponse) : null,
 			})
 		}
 	}
 
+	if (selected) {
+		const urls = zones.map((z) => z.href + '/status')
+		const statuses = await readGroup(client, urls)
+		for (const [index, zone] of zones.entries()) {
+			const response = statuses[index]!
+			assertSuccessfulResponse(response, 'zone status read')
+			const status = response.Body?.ZoneStatus as
+				| { Zone?: { href?: string }; href?: string }
+				| undefined
+			if (
+				(status?.Zone?.href && status.Zone.href !== zone.href) ||
+				(status?.href &&
+					status.href !== urls[index] &&
+					status.href !== zone.href)
+			)
+				throw Error('Unexpected zone in LEAP status')
+			zone.status = mapZoneStatus(response)
+		}
+	}
 	return zones.sort(
 		(left, right) =>
 			left.areaPath.join('/').localeCompare(right.areaPath.join('/')) ||
@@ -999,6 +1093,7 @@ async function buildVirtualButtons(
 }
 
 export async function loadLutronInventory(input: {
+	zoneIds?: string[]
 	processor: LutronPersistedProcessor
 	credentials: LutronCredentials
 	createClient?: typeof createLutronLeapClient
@@ -1008,8 +1103,31 @@ export async function loadLutronInventory(input: {
 	)
 	try {
 		await client.login(input.credentials)
-		const areas = await buildAreaTree(client, input.processor.processorId)
-		const zones = await buildZones(client, input.processor.processorId, areas)
+		const selected = input.zoneIds ? new Set(input.zoneIds) : undefined
+		const areas = await buildAreaTree(
+			client,
+			input.processor.processorId,
+			!!selected,
+		)
+		const zones = await buildZones(
+			client,
+			input.processor.processorId,
+			areas,
+			selected,
+		)
+		if (selected)
+			return {
+				processor: toLutronPublicProcessor(input.processor),
+				areas,
+				zones,
+				controlStations: [],
+				missingZoneIds: [...selected].filter(
+					(id) => !zones.some((zone) => zone.zoneId === id),
+				),
+				buttons: [],
+				virtualButtons: [],
+				sceneButtons: [],
+			}
 		const controlStations = await buildControlStations(
 			client,
 			input.processor.processorId,
@@ -1303,7 +1421,7 @@ export async function listenOffice(
 		id: string,
 		status: Pick<LutronZoneStatus, 'level' | 'switchedLevel'>,
 	) => void,
-	ready: () => void,
+	ready: (probe: () => Promise<boolean>) => void,
 	scene: (id: string) => void,
 ) {
 	const socket = await createTlsSocket({
@@ -1313,6 +1431,7 @@ export async function listenOffice(
 	socket.on('error', () => socket.destroy())
 	let ping: NodeJS.Timeout | undefined
 	let watchdog: NodeJS.Timeout | undefined
+	const probes = new Map<string, (ok: boolean) => void>()
 	try {
 		assertSuccessfulResponse(
 			await sendLeapMessage(socket, {
@@ -1393,13 +1512,38 @@ export async function listenOffice(
 			}
 		}
 		handle(initial)
-		ready()
+		// Before using pushed values, require a fresh round trip on this exact
+		// subscription. A half-open stream can otherwise appear healthy until timeout.
+		const member = members.values().next().value
+		if (!member) throw Error('No subscription members')
+		const probeUrl = member + '/status'
+		ready(
+			() =>
+				new Promise<boolean>((resolve) => {
+					if (socket.destroyed) {
+						resolve(false)
+						return
+					}
+					const tag = randomUUID()
+					const timer = setTimeout(() => {
+						socket.destroy()
+						finish(false)
+					}, 1500)
+					function finish(ok: boolean) {
+						clearTimeout(timer)
+						probes.delete(tag)
+						resolve(ok)
+					}
+					probes.set(tag, finish)
+					read(probeUrl, 'ReadRequest', tag)
+				}),
+		)
 		watchdog = setTimeout(() => socket.destroy(), 75000)
-		function read(url: string, type = 'ReadRequest') {
+		function read(url: string, type = 'ReadRequest', tag = randomUUID()) {
 			socket.write(
 				JSON.stringify({
 					CommuniqueType: type,
-					Header: { ClientTag: randomUUID(), Url: url },
+					Header: { ClientTag: tag, Url: url },
 				}) + '\n',
 			)
 		}
@@ -1420,9 +1564,23 @@ export async function listenOffice(
 			const line = await readNextLine(socket, 65000)
 			if (!line) break
 			watchdog.refresh()
-			handle(JSON.parse(line) as LeapResponse)
+			const response = JSON.parse(line) as LeapResponse
+			const done = probes.get(response.Header?.ClientTag ?? '')
+			if (done) {
+				assertSuccessfulResponse(response, 'subscription check')
+				if (
+					response.CommuniqueType !== 'ReadResponse' ||
+					(!response.Body?.ZoneStatus &&
+						!Array.isArray(response.Body?.ZoneStatuses)) ||
+					(response.Header?.Url && response.Header.Url !== probeUrl)
+				)
+					throw Error('Invalid LEAP subscription check')
+			}
+			handle(response)
+			done?.(!socket.destroyed)
 		}
 	} finally {
+		for (const finish of probes.values()) finish(false)
 		clearInterval(ping)
 		clearTimeout(watchdog)
 		socket.destroy()

@@ -7,19 +7,20 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 	try {
 		let report!: Parameters<Parameters<typeof createOfficeWatch>[0]>[0]
 		let end!: () => void
+		let answers = true
 		const notify = vi.fn(async () => 204)
 		const read = createOfficeWatch(
 			async (send, ready) => {
 				report = send
 				for (const id of officeIds) send(id, { level: 0, switchedLevel: null })
-				ready()
+				ready(async () => answers)
 				await new Promise<void>((resolve) => {
 					end = resolve
 				})
 			},
 			{ notify },
 		)
-		expect(read().zones).toHaveLength(11)
+		expect((await read.verified()).zones).toHaveLength(11)
 		await vi.advanceTimersByTimeAsync(200)
 		report('other', { level: 100, switchedLevel: null })
 		report('595', { level: 0, switchedLevel: null })
@@ -30,11 +31,22 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 		await vi.advanceTimersByTimeAsync(200)
 		expect(notify).toHaveBeenCalledTimes(2)
 		expect(read().zones[0]?.status.level).toBe(100)
+		// A silent connection is not live, even before its listener stops.
+		answers = false
+		expect(await read.verified()).toMatchObject({
+			zones: [],
+			watch: { subscribed: false },
+		})
+		answers = true
 		end()
 		await vi.advanceTimersByTimeAsync(1)
 		expect(read().zones).toHaveLength(0)
+		expect(await read.verified()).toMatchObject({
+			zones: [],
+			watch: { subscribed: false },
+		})
 		await vi.advanceTimersByTimeAsync(15150)
-		expect(read().watch.subscribed).toBe(true)
+		expect((await read.verified()).watch.subscribed).toBe(true)
 	} finally {
 		vi.useRealTimers()
 	}

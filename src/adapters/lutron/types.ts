@@ -154,6 +154,8 @@ export type LutronSceneButton =
 	  } & LutronVirtualButton)
 
 export type LutronInventory = {
+	/** Requested zones the processor no longer lists. Only on selected reads. */
+	missingZoneIds?: Array<string>
 	processor: LutronPublicProcessor
 	areas: Array<LutronArea>
 	zones: Array<LutronZone>
