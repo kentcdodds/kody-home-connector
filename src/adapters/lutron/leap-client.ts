@@ -540,7 +540,7 @@ async function readBatch(socket: TLSSocket, urls: string[]) {
 		if (socket.destroyed) throw Error('LEAP connection closed')
 		socket.write(requests.join('\n') + '\n')
 		while (tags.size) {
-			const line = await readNextLine(socket, 1500)
+			const line = await readNextLine(socket, 3000)
 			if (!line || socket.destroyed)
 				throw Error('LEAP connection closed during inventory')
 			const response = JSON.parse(line) as LeapResponse

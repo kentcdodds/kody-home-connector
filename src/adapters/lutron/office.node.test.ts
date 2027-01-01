@@ -33,7 +33,10 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 		end()
 		await vi.advanceTimersByTimeAsync(1)
 		expect(read().zones).toHaveLength(0)
-		await expect(read.verified()).rejects.toThrow()
+		expect(await read.verified()).toMatchObject({
+			zones: [],
+			watch: { subscribed: false },
+		})
 		await vi.advanceTimersByTimeAsync(15150)
 		expect((await read.verified()).watch.subscribed).toBe(true)
 	} finally {

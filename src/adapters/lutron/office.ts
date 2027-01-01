@@ -163,9 +163,10 @@ export function createOfficeWatch(
 		async verified() {
 			void run()
 			const current = probe
-			if (!current || !(await current()) || current !== probe || !subscribed)
-				throw Error('Lighting subscription unavailable')
-			return read()
+			const live = !!current && (await current()) && current === probe
+			// While connecting, or after a failed check, report the connection
+			// state without any levels.
+			return live ? read() : { ...read(), zones: [] }
 		},
 		announce() {
 			if (subscribed) emit({ kind: 'connection', connected: true })
