@@ -16,7 +16,7 @@
     "dev": "node --watch server/dev-server.ts",
     "start": "NODE_ENV=production node --import ./src/sentry-init.ts index.ts",
     "start:mocks": "MOCKS=true ROKU_DISCOVERY_URL=http://roku.mock.local/discovery NODE_ENV=production node --import ./src/sentry-init.ts index.ts",
-    "test": "vitest run && node --test tests/telemetry.test.mjs",
+    "test": "vitest run && node --test tests/telemetry.test.mjs && node --test --test-concurrency=1 playback/*.test.mjs && node playback/permission-contract.mjs",
     "lint": "oxlint .",
     "lint:fix": "oxlint . --fix",
     "format": "oxfmt",
