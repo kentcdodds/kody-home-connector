@@ -1696,19 +1696,28 @@ test('bond shade batches reach the fallback address and report a rejected token 
 		vi.useFakeTimers()
 		const calls: Array<string> = []
 		let rejectToken = false
+		let primaryDown = true
+		// The platform timeout signal does not follow fake timers.
+		vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+			const controller = new AbortController()
+			setTimeout(
+				() => controller.abort(new DOMException('Timed out', 'TimeoutError')),
+				ms,
+			)
+			return controller.signal
+		})
 		globalThis.fetch = vi.fn(
 			async (input: RequestInfo | URL, init?: RequestInit) => {
 				const url = String(input)
 				calls.push(url)
-				if (url.startsWith('http://primary.invalid'))
+				if (
+					primaryDown
+						? url.startsWith('http://primary.invalid')
+						: /\/bad\d\//.test(url)
+				)
 					return await new Promise<Response>((_, reject) => {
 						init?.signal?.addEventListener('abort', () =>
 							reject(init.signal!.reason),
-						)
-						// The platform timeout signal does not follow fake timers.
-						setTimeout(
-							() => reject(new DOMException('Timed out', 'TimeoutError')),
-							900,
 						)
 					})
 				await new Promise((resolve) => setTimeout(resolve, 20))
@@ -1723,7 +1732,9 @@ test('bond shade batches reach the fallback address and report a rejected token 
 		expect((await batch).positions).toEqual(
 			ids.map((deviceId) => ({ deviceId, position: 50 })),
 		)
-		expect(calls.filter((url) => url.includes('primary'))).toHaveLength(2)
+		// The primary gets three tries in under a second, leaving the rest of
+		// the budget to the fallback.
+		expect(calls.filter((url) => url.includes('primary'))).toHaveLength(3)
 
 		rejectToken = true
 		calls.length = 0
@@ -1746,7 +1757,26 @@ test('bond shade batches reach the fallback address and report a rejected token 
 		await vi.advanceTimersByTimeAsync(6000)
 		await ahead
 		expect((await behind).positions).toEqual([{ deviceId: 'd1', position: 50 }])
+
+		// Two devices that never answer do not hide the others, whatever the order.
+		primaryDown = false
+		calls.length = 0
+		const mixed = bond.getShadePositions(undefined, [
+			'bad1',
+			'bad2',
+			'd0',
+			'd1',
+		])
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await mixed).positions.map((row) => row.position)).toEqual([
+			null,
+			null,
+			50,
+			50,
+		])
+		expect(calls.every((url) => url.includes('primary'))).toBe(true)
 	} finally {
+		vi.restoreAllMocks()
 		vi.useRealTimers()
 		globalThis.fetch = previousFetch
 		await storage.close()

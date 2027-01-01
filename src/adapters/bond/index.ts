@@ -1076,7 +1076,11 @@ export function createBondAdapter(input: {
 				let cursor = 0
 				let received = false
 				let stop = false
-				async function worker() {
+				// An address gets this long to answer anything. One reader waits
+				// for a slow bridge while the other moves on to more devices, so
+				// two bad devices cannot make a working bridge look unreachable.
+				const answerBy = Date.now() + 950
+				async function worker(firstTimeoutMs: number) {
 					while (!stop && cursor < positions.length) {
 						const remaining = deadline - Date.now()
 						if (remaining <= 0) return
@@ -1086,9 +1090,12 @@ export function createBondAdapter(input: {
 								baseUrl,
 								token,
 								deviceId: item.deviceId,
-								// Until the address answers, allow a slow bridge longer.
-								// Both addresses still fit in the scan budget.
-								timeoutMs: Math.min(received ? 450 : 900, remaining),
+								timeoutMs: Math.min(
+									received
+										? 450
+										: Math.min(firstTimeoutMs, answerBy - Date.now()),
+									remaining,
+								),
 							})
 							received = true
 							const value = state?.['position']
@@ -1130,7 +1137,7 @@ export function createBondAdapter(input: {
 							else if (isBondNetworkFailure(error)) {
 								networkError = error
 								// Leave the remaining budget for the fallback address.
-								if (!received) return
+								if (!received && Date.now() + 50 >= answerBy) return
 							}
 							// Do not continue a burst against a rate-limited bridge.
 							if (
@@ -1142,7 +1149,7 @@ export function createBondAdapter(input: {
 						if (cursor < positions.length && !stop) await wait(50)
 					}
 				}
-				await Promise.all([worker(), worker()])
+				await Promise.all([worker(900), worker(450)])
 				if (authError) throw authError
 				// Preserve normal bridge outage handling and persisted cooldown.
 				if (!received && networkError) throw networkError
