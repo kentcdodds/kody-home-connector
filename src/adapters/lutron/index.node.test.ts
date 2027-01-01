@@ -76,6 +76,10 @@ test('lutron inventory and commands work in mock mode with stored credentials', 
 
 		expect(inventory.areas.length).toBeGreaterThan(0)
 		expect(inventory.zones.length).toBeGreaterThan(0)
+		const first = inventory.zones[0]!
+		const scoped = await lutron.getInventory(processorId, [first.zoneId])
+		expect(scoped.zones).toEqual([first])
+		expect(scoped.sceneButtons).toEqual([])
 		expect(inventory.buttons.length).toBeGreaterThan(0)
 		expect(liveButton).toBeDefined()
 		expect(practicalZone).toBeDefined()

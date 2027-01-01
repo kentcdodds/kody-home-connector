@@ -786,6 +786,16 @@ test('mcp server exposes Samsung tools and executes samsung_list_devices', async
 		expect(lutronProcessors.structuredContent).toMatchObject({
 			processors: expect.any(Array),
 		})
+		for (const zoneIds of [[], ['invalid'], Array(65).fill('1')]) {
+			const invalid = await mcp.callTool('lutron_get_inventory', {
+				processorId: 'fixture',
+				zoneIds,
+			})
+			expect(invalid.isError).toBe(true)
+			expect(invalid.structuredContent).toMatchObject({
+				error: { code: 'invalid_tool_arguments' },
+			})
+		}
 		const missingLutronProcessor = await mcp.callTool('lutron_get_inventory', {
 			processorId: 'missing-processor',
 		})

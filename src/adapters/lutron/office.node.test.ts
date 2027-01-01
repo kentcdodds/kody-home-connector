@@ -12,14 +12,14 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 			async (send, ready) => {
 				report = send
 				for (const id of officeIds) send(id, { level: 0, switchedLevel: null })
-				ready()
+				ready(async () => true)
 				await new Promise<void>((resolve) => {
 					end = resolve
 				})
 			},
 			{ notify },
 		)
-		expect(read().zones).toHaveLength(11)
+		expect((await read.verified()).zones).toHaveLength(11)
 		await vi.advanceTimersByTimeAsync(200)
 		report('other', { level: 100, switchedLevel: null })
 		report('595', { level: 0, switchedLevel: null })
@@ -33,8 +33,9 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 		end()
 		await vi.advanceTimersByTimeAsync(1)
 		expect(read().zones).toHaveLength(0)
+		await expect(read.verified()).rejects.toThrow()
 		await vi.advanceTimersByTimeAsync(15150)
-		expect(read().watch.subscribed).toBe(true)
+		expect((await read.verified()).watch.subscribed).toBe(true)
 	} finally {
 		vi.useRealTimers()
 	}

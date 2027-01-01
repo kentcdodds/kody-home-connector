@@ -107,7 +107,7 @@ export function createLutronAdapter(input: {
 		)
 	}
 
-	async function buildMockInventory(processorId: string) {
+	async function buildMockInventory(processorId: string, zoneIds?: string[]) {
 		const processor = await requireLutronProcessor(
 			input.storage,
 			input.config.homeConnectorId,
@@ -117,6 +117,16 @@ export function createLutronAdapter(input: {
 		const zones = areas.flatMap((area) =>
 			listMockLutronZones(processorId, area.areaId),
 		)
+		if (zoneIds)
+			return {
+				processor: toLutronPublicProcessor(processor),
+				areas,
+				zones: zones.filter((zone) => zoneIds.includes(zone.zoneId)),
+				controlStations: [],
+				buttons: [],
+				virtualButtons: [],
+				sceneButtons: [],
+			}
 		const controlStations = areas.flatMap((area) =>
 			listMockLutronControlStations(processorId, area.areaId),
 		)
@@ -253,9 +263,9 @@ export function createLutronAdapter(input: {
 		officeInventory(processorId: string) {
 			if (processorId !== officeProcessor || input.config.mocksEnabled)
 				throw Error('Office monitor unavailable')
-			return office()
+			return office.verified()
 		},
-		async getInventory(processorId: string) {
+		async getInventory(processorId: string, zoneIds?: string[]) {
 			const processor = await requireLutronProcessor(
 				input.storage,
 				input.config.homeConnectorId,
@@ -266,10 +276,11 @@ export function createLutronAdapter(input: {
 				const inventory =
 					input.config.mocksEnabled && isMockLutronHost(processor.host)
 						? {
-								...(await buildMockInventory(processorId)),
+								...(await buildMockInventory(processorId, zoneIds)),
 								processor: toLutronPublicProcessor(processor),
 							}
 						: await loadLutronInventory({
+								zoneIds,
 								processor,
 								credentials,
 							})
@@ -282,12 +293,15 @@ export function createLutronAdapter(input: {
 				})
 				return inventory
 			} catch (error) {
-				await updateLutronAuthFailure({
-					storage: input.storage,
-					connectorId: input.config.homeConnectorId,
-					processorId,
-					error,
-				})
+				// A failed snapshot is unavailable. Preserve the last successful login
+				// on transport errors so clients can open a new session on their next read.
+				if (!zoneIds || isLutronInvalidCredentialsError(error))
+					await updateLutronAuthFailure({
+						storage: input.storage,
+						connectorId: input.config.homeConnectorId,
+						processorId,
+						error,
+					})
 				throw error
 			}
 		},

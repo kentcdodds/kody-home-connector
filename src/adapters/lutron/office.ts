@@ -27,7 +27,7 @@ export const sceneIds = new Set(['329', '333', '369'])
 const allowed = new Set(groups.flatMap(([, , ids]) => [...ids]))
 type Listen = (
 	report: Report,
-	ready: () => void,
+	ready: (probe: () => Promise<boolean>) => void,
 	scene: (id: string) => void,
 ) => Promise<void>
 type Payload = Record<string, unknown>
@@ -36,6 +36,7 @@ export function createOfficeWatch(
 	delivery: { notify: (payload: Payload) => Promise<number> },
 ) {
 	const values = new Map<string, Status>()
+	let probe: (() => Promise<boolean>) | undefined
 	let running = false,
 		subscribed = false,
 		lastPush = 0,
@@ -110,7 +111,8 @@ export function createOfficeWatch(
 			try {
 				await listen(
 					report,
-					() => {
+					(check) => {
+						probe = check
 						lastError = ''
 						subscribed = true
 						emit({ kind: 'connection', connected: true })
@@ -126,6 +128,7 @@ export function createOfficeWatch(
 			flush()
 			if (subscribed) emit({ kind: 'connection', connected: false })
 			subscribed = false
+			probe = undefined
 			lastStatus = 0
 			values.clear()
 			reconnects++
@@ -157,6 +160,13 @@ export function createOfficeWatch(
 		}
 	}
 	return Object.assign(read, {
+		async verified() {
+			void run()
+			const current = probe
+			if (!current || !(await current()) || current !== probe || !subscribed)
+				throw Error('Lighting subscription unavailable')
+			return read()
+		},
 		announce() {
 			if (subscribed) emit({ kind: 'connection', connected: true })
 		},
