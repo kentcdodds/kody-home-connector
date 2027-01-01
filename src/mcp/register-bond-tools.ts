@@ -440,6 +440,32 @@ export function registerBondHomeConnectorTools(input: {
 
 	registerTool(
 		{
+			name: 'bond_get_shade_positions',
+			title: 'Read Bond Shade Positions',
+			description:
+				'Read current bridge positions for specified device IDs on one adopted bridge. Null means unavailable. A bridge report is not proof of physical travel.',
+			...bridgeScopedSchema({
+				deviceIds: z
+					.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/))
+					.min(1)
+					.max(32),
+			}),
+			annotations: { readOnlyHint: true, idempotentHint: true },
+		},
+		async (args) => {
+			const result = await bond.getShadePositions(
+				args['bridgeId'] as string | undefined,
+				args['deviceIds'] as string[],
+			)
+			return {
+				content: [{ type: 'text', text: JSON.stringify(result) }],
+				structuredContent: result,
+			}
+		},
+	)
+
+	registerTool(
+		{
 			name: 'bond_shade_open',
 			title: 'Open Bond Shade',
 			description:

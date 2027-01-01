@@ -1540,3 +1540,245 @@ test('bond missing token errors are marked as expected operator noise', async ()
 		await storage.close()
 	}
 })
+
+test('a shade batch shares bridge pacing, bounds concurrent GETs and keeps each result separate', async () => {
+	const config = {
+		...createConfig(),
+		bondRequestPaceMs: 500,
+		bondCircuitBreakerCooldownMs: 60000,
+	}
+	const storage = await createHomeConnectorStorage(config)
+	const bond = createBondAdapter({ config, storage, state: createAppState() })
+	const bridgeId = 'fixture'
+	const previousFetch = globalThis.fetch
+	try {
+		await upsertDiscoveredBondBridges(storage, config.homeConnectorId, [
+			{
+				bridgeId,
+				bondid: bridgeId,
+				instanceName: 'Test',
+				host: 'bridge.invalid',
+				port: 80,
+				address: null,
+				model: null,
+				fwVer: null,
+				lastSeenAt: new Date().toISOString(),
+				rawDiscovery: {},
+			},
+		])
+		await adoptBondBridge(storage, config.homeConnectorId, bridgeId)
+		await bond.setToken(bridgeId, 'fixture')
+		vi.useFakeTimers()
+		const start = Date.now()
+		const calls: Array<{
+			url: string
+			method: string | undefined
+			at: number
+		}> = []
+		let active = 0
+		let peak = 0
+		let outage = false
+		let latency = 20
+		globalThis.fetch = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input)
+				calls.push({ url, method: init?.method, at: Date.now() - start })
+				peak = Math.max(peak, ++active)
+				await new Promise((resolve) => setTimeout(resolve, latency))
+				active--
+				if (url.endsWith('/limited/state'))
+					return Response.json({}, { status: 429 })
+				if (url.endsWith('/d8/state'))
+					return Response.json({ position: 40, position_assumed: true })
+				if (outage || url.endsWith('/d1/state'))
+					throw new TypeError('fetch failed')
+				if (url.endsWith('/d2/state')) return Response.json({}, { status: 404 })
+				if (url.endsWith('/d3/state'))
+					return Response.json({ position: 99, assumed: true })
+				if (url.endsWith('/d4/state')) return Response.json({ position: 101 })
+				if (url.endsWith('/d5/state')) return Response.json({ position: null })
+				if (url.endsWith('/d6/state'))
+					return Response.json({ position: 42, source: 'last-applied' })
+				if (url.endsWith('/d7/state')) return Response.json({ position: 44.5 })
+				return Response.json({
+					position: url.endsWith('/d0/state') ? 0 : 100,
+					extra: 'ignored',
+				})
+			},
+		) as typeof fetch
+		for (const invalid of [
+			[],
+			['a', 'a'],
+			['..'],
+			Array.from({ length: 33 }, (_, i) => String(i)),
+		])
+			await expect(bond.getShadePositions(undefined, invalid)).rejects.toThrow()
+		const ids = Array.from({ length: 19 }, (_, i) => 'd' + String(i))
+		const batch = bond.getShadePositions(undefined, ids)
+		await vi.advanceTimersByTimeAsync(5)
+		const second = bond.getShadePositions(undefined, ['d0'])
+		await vi.advanceTimersByTimeAsync(900)
+		const { positions } = await batch
+		expect(positions).toEqual(
+			ids.map((deviceId, i) => ({
+				deviceId,
+				position: i === 0 ? 0 : i <= 8 ? null : 100,
+			})),
+		)
+		expect(calls).toHaveLength(ids.length)
+		expect(peak).toBe(2)
+		expect(calls.map((c) => c.method)).toEqual(ids.map(() => 'GET'))
+		expect(calls.map((c) => c.url)).toEqual(
+			ids.map((id) => 'http://bridge.invalid/v2/devices/' + id + '/state'),
+		)
+		await vi.advanceTimersByTimeAsync(500)
+		expect((await second).positions).toEqual([{ deviceId: 'd0', position: 0 }])
+		expect(calls.at(-1)!.at).toBeGreaterThanOrEqual(calls[18]!.at + 520)
+		const limited = bond.getShadePositions(undefined, ['limited', 'd1', 'd9'])
+		await vi.advanceTimersByTimeAsync(600)
+		expect((await limited).positions.map((row) => row.position)).toEqual([
+			null,
+			null,
+			null,
+		])
+		expect(calls).toHaveLength(ids.length + 3)
+		// A slow bridge consumes the scan budget. Keep completed rows and
+		// start no further requests after expiry.
+		await vi.advanceTimersByTimeAsync(500)
+		latency = 350
+		const slow = bond.getShadePositions(undefined, ids)
+		await vi.advanceTimersByTimeAsync(2100)
+		expect(
+			(await slow).positions.slice(10).every((row) => row.position === null),
+		).toBe(true)
+		expect(calls).toHaveLength(ids.length + 13)
+		latency = 20
+		outage = true
+		const failed = expect(
+			bond.getShadePositions(undefined, ['d0', 'd1']),
+		).rejects.toThrow()
+		await vi.advanceTimersByTimeAsync(1000)
+		await failed
+		const count = calls.length
+		await expect(bond.getShadePositions(undefined, ids)).rejects.toMatchObject({
+			name: 'BondCircuitBreakerError',
+		})
+		expect(calls).toHaveLength(count)
+	} finally {
+		vi.useRealTimers()
+		globalThis.fetch = previousFetch
+		await storage.close()
+	}
+})
+
+test('bond shade batches reach the fallback address and report a rejected token without a cooldown', async () => {
+	const config = createConfig()
+	const storage = await createHomeConnectorStorage(config)
+	const bond = createBondAdapter({ config, state: createAppState(), storage })
+	const previousFetch = globalThis.fetch
+	try {
+		await upsertDiscoveredBondBridges(storage, config.homeConnectorId, [
+			{
+				bridgeId: 'BONDTEST',
+				bondid: 'BONDTEST',
+				instanceName: 'Test',
+				host: 'primary.invalid',
+				port: 80,
+				address: '192.0.2.1',
+				model: null,
+				fwVer: null,
+				lastSeenAt: new Date().toISOString(),
+				rawDiscovery: { address: '192.0.2.1' },
+			},
+		])
+		await adoptBondBridge(storage, config.homeConnectorId, 'BONDTEST')
+		await bond.setToken('BONDTEST', 'fixture')
+		vi.useFakeTimers()
+		const calls: Array<string> = []
+		let rejectToken = false
+		let primaryDown = true
+		// The platform timeout signal does not follow fake timers.
+		vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+			const controller = new AbortController()
+			setTimeout(
+				() => controller.abort(new DOMException('Timed out', 'TimeoutError')),
+				ms,
+			)
+			return controller.signal
+		})
+		globalThis.fetch = vi.fn(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = String(input)
+				calls.push(url)
+				if (
+					primaryDown
+						? url.startsWith('http://primary.invalid')
+						: /\/bad\d\//.test(url)
+				)
+					return await new Promise<Response>((_, reject) => {
+						init?.signal?.addEventListener('abort', () =>
+							reject(init.signal!.reason),
+						)
+					})
+				await new Promise((resolve) => setTimeout(resolve, 20))
+				if (rejectToken)
+					return Response.json({ message: 'unauthorized' }, { status: 401 })
+				return Response.json({ position: 50 })
+			},
+		) as typeof fetch
+		const ids = Array.from({ length: 19 }, (_, i) => 'd' + String(i))
+		const batch = bond.getShadePositions(undefined, ids)
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await batch).positions).toEqual(
+			ids.map((deviceId) => ({ deviceId, position: 50 })),
+		)
+		// The primary gets three tries in under a second, leaving the rest of
+		// the budget to the fallback.
+		expect(calls.filter((url) => url.includes('primary'))).toHaveLength(3)
+
+		rejectToken = true
+		calls.length = 0
+		const rejected = expect(
+			bond.getShadePositions(undefined, ids),
+		).rejects.toThrow('Bond HTTP 401')
+		await vi.advanceTimersByTimeAsync(3000)
+		await rejected
+		expect(calls.filter((url) => url.includes('192.0.2.1'))).toHaveLength(2)
+
+		// Neither problem opened the bridge cooldown.
+		rejectToken = false
+		const next = bond.getShadePositions(undefined, ['d0'])
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await next).positions).toEqual([{ deviceId: 'd0', position: 50 }])
+
+		// A read waits out a full slow scan ahead of it.
+		const ahead = bond.getShadePositions(undefined, ids)
+		const behind = bond.getShadePositions(undefined, ['d1'])
+		await vi.advanceTimersByTimeAsync(6000)
+		await ahead
+		expect((await behind).positions).toEqual([{ deviceId: 'd1', position: 50 }])
+
+		// Two devices that never answer do not hide the others, whatever the order.
+		primaryDown = false
+		calls.length = 0
+		const mixed = bond.getShadePositions(undefined, [
+			'bad1',
+			'bad2',
+			'd0',
+			'd1',
+		])
+		await vi.advanceTimersByTimeAsync(3000)
+		expect((await mixed).positions.map((row) => row.position)).toEqual([
+			null,
+			null,
+			50,
+			50,
+		])
+		expect(calls.every((url) => url.includes('primary'))).toBe(true)
+	} finally {
+		vi.restoreAllMocks()
+		vi.useRealTimers()
+		globalThis.fetch = previousFetch
+		await storage.close()
+	}
+})
