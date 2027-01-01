@@ -1050,7 +1050,9 @@ export function createBondAdapter(input: {
 		) {
 			throw new Error('Expected 1 to 32 distinct Bond device IDs.')
 		}
-		const queuedUntil = Date.now() + 2000
+		// A full scan ahead of this one plus the bridge pace takes 2.5 seconds.
+		// Callers have normally given up after four.
+		const queuedUntil = Date.now() + 4000
 		let deadline = 0
 		const bridge = await requireAdoptedBridge(bridgeId)
 		const token = await requireToken(bridge)

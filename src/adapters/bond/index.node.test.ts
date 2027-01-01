@@ -1739,6 +1739,13 @@ test('bond shade batches reach the fallback address and report a rejected token 
 		const next = bond.getShadePositions(undefined, ['d0'])
 		await vi.advanceTimersByTimeAsync(3000)
 		expect((await next).positions).toEqual([{ deviceId: 'd0', position: 50 }])
+
+		// A read waits out a full slow scan ahead of it.
+		const ahead = bond.getShadePositions(undefined, ids)
+		const behind = bond.getShadePositions(undefined, ['d1'])
+		await vi.advanceTimersByTimeAsync(6000)
+		await ahead
+		expect((await behind).positions).toEqual([{ deviceId: 'd1', position: 50 }])
 	} finally {
 		vi.useRealTimers()
 		globalThis.fetch = previousFetch
