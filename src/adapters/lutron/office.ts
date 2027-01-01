@@ -166,7 +166,9 @@ export function createOfficeWatch(
 			const live = !!current && (await current()) && current === probe
 			// While connecting, or after a failed check, report the connection
 			// state without any levels.
-			return live ? read() : { ...read(), zones: [] }
+			const result = read()
+			if (live) return result
+			return { zones: [], watch: { ...result.watch, subscribed: false } }
 		},
 		announce() {
 			if (subscribed) emit({ kind: 'connection', connected: true })

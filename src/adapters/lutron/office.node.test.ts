@@ -7,12 +7,13 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 	try {
 		let report!: Parameters<Parameters<typeof createOfficeWatch>[0]>[0]
 		let end!: () => void
+		let answers = true
 		const notify = vi.fn(async () => 204)
 		const read = createOfficeWatch(
 			async (send, ready) => {
 				report = send
 				for (const id of officeIds) send(id, { level: 0, switchedLevel: null })
-				ready(async () => true)
+				ready(async () => answers)
 				await new Promise<void>((resolve) => {
 					end = resolve
 				})
@@ -30,6 +31,13 @@ test('one connection, Office only, merged changes, no stale data after disconnec
 		await vi.advanceTimersByTimeAsync(200)
 		expect(notify).toHaveBeenCalledTimes(2)
 		expect(read().zones[0]?.status.level).toBe(100)
+		// A silent connection is not live, even before its listener stops.
+		answers = false
+		expect(await read.verified()).toMatchObject({
+			zones: [],
+			watch: { subscribed: false },
+		})
+		answers = true
 		end()
 		await vi.advanceTimersByTimeAsync(1)
 		expect(read().zones).toHaveLength(0)
