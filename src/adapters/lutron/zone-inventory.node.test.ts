@@ -121,6 +121,11 @@ test('selected inventory retains area paths and live status with bounded pipelin
 	expect(few.groups).toBeLessThan(16)
 	expect(all.groups).toBeGreaterThan(170)
 	expect(few.destroyed).toBe(true)
+	expect(result.missingZoneIds).toEqual([])
+	expect(full.missingZoneIds).toBeUndefined()
+	const removed = await scan(new Processor(), ['20', '9999'])
+	expect(removed.zones.map((zone) => zone.zoneId)).toEqual(['20'])
+	expect(removed.missingZoneIds).toEqual(['9999'])
 })
 test('a lost session or mismatched status discards the scan and the next login gets fresh levels', async () => {
 	for (const failure of ['close', 'tag', 'wrong']) {

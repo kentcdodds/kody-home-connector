@@ -2065,7 +2065,7 @@ export function createHomeConnectorMcpServer(input: {
 					.max(64)
 					.optional()
 					.describe(
-						'Read fresh zone levels and area paths for these IDs only. Skips control stations and buttons. Omit scope.',
+						'Read fresh zone levels and area paths for these IDs only. Skips control stations and buttons. IDs the processor no longer lists are in missingZoneIds. Omit scope.',
 					),
 			}),
 			annotations: {

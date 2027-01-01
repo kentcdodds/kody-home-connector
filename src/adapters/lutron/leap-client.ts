@@ -1121,6 +1121,9 @@ export async function loadLutronInventory(input: {
 				areas,
 				zones,
 				controlStations: [],
+				missingZoneIds: [...selected].filter(
+					(id) => !zones.some((zone) => zone.zoneId === id),
+				),
 				buttons: [],
 				virtualButtons: [],
 				sceneButtons: [],

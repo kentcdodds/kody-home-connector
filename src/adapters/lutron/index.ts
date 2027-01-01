@@ -122,6 +122,9 @@ export function createLutronAdapter(input: {
 				processor: toLutronPublicProcessor(processor),
 				areas,
 				zones: zones.filter((zone) => zoneIds.includes(zone.zoneId)),
+				missingZoneIds: zoneIds.filter(
+					(id) => !zones.some((zone) => zone.zoneId === id),
+				),
 				controlStations: [],
 				buttons: [],
 				virtualButtons: [],
