@@ -140,9 +140,11 @@ export async function bondGetDeviceState(input: {
 	baseUrl: string
 	token: string
 	deviceId: string
+	timeoutMs?: number
 }) {
 	const json = (await bondRequestJson({
 		baseUrl: input.baseUrl,
+		timeoutMs: input.timeoutMs,
 		path: `/v2/devices/${encodeURIComponent(input.deviceId)}/state`,
 		method: 'GET',
 		token: input.token,

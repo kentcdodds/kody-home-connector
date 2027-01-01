@@ -1230,6 +1230,19 @@ test('mcp server exposes Samsung tools and executes samsung_list_devices', async
 		expect(bondDevices.structuredContent).toMatchObject({
 			devices: expect.any(Array),
 		})
+		const batch = await mcp.callTool('bond_get_shade_positions', {
+			deviceIds: ['mockdev1', 'missing'],
+		})
+		expect(batch.structuredContent).toEqual({
+			positions: [
+				{ deviceId: 'mockdev1', position: 100 },
+				{ deviceId: 'missing', position: null },
+			],
+		})
+		expect(
+			(await mcp.callTool('bond_get_shade_positions', { deviceIds: [] }))
+				.isError,
+		).toBe(true)
 		const shadeMove = await mcp.callTool('bond_shade_set_position', {
 			bridgeId: 'MOCKBOND1',
 			deviceId: 'mockdev1',

@@ -1035,7 +1035,99 @@ export function createBondAdapter(input: {
 		return promise
 	}
 
+	// As with listDevices, the bridge queue owns the entire operation. Two
+	// independent readers let a slow device time out without blocking its peers.
+	// Nothing from a completed scan is reused by another read or an action.
+	async function getShadePositions(
+		bridgeId: string | undefined,
+		deviceIds: string[],
+	) {
+		if (
+			!deviceIds.length ||
+			deviceIds.length > 32 ||
+			new Set(deviceIds).size !== deviceIds.length ||
+			deviceIds.some((id) => !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
+		) {
+			throw new Error('Expected 1 to 32 distinct Bond device IDs.')
+		}
+		const deadline = Date.now() + 2000
+		let networkError: unknown
+		const bridge = await requireAdoptedBridge(bridgeId)
+		const token = await requireToken(bridge)
+		return withTrackedBondBridgeRequest({
+			bridge,
+			operation: 'read shade positions',
+			request: async (baseUrl) => {
+				if (Date.now() >= deadline)
+					throw networkError ?? new Error('Shade read expired in queue.')
+				const positions = deviceIds.map((deviceId) => ({
+					deviceId,
+					position: null as number | null,
+				}))
+				let cursor = 0
+				let received = false
+				let stop = false
+				async function worker() {
+					while (!stop && cursor < positions.length) {
+						const remaining = deadline - Date.now()
+						if (remaining <= 0) return
+						const item = positions[cursor++]!
+						try {
+							const state = await bondGetDeviceState({
+								baseUrl,
+								token,
+								deviceId: item.deviceId,
+								timeoutMs: Math.min(450, remaining),
+							})
+							received = true
+							const value = state?.['position']
+							if (
+								typeof value === 'number' &&
+								Number.isInteger(value) &&
+								value >= 0 &&
+								value <= 100 &&
+								!state['error'] &&
+								!state['assumed'] &&
+								!state['position_assumed'] &&
+								!state['unknown'] &&
+								state['position_valid'] !== false &&
+								state['ok'] !== false &&
+								!state['estimated'] &&
+								!state['stale'] &&
+								(state['source'] === undefined ||
+									state['source'] === 'reported')
+							) {
+								item.position = value
+							}
+						} catch (error) {
+							// Even an HTTP error confirms reachability. Only retry a
+							// different address when the entire bridge was unreachable.
+							if (
+								error instanceof Error &&
+								error.message.startsWith('Bond HTTP ')
+							)
+								received = true
+							else if (isBondNetworkFailure(error)) networkError = error
+							// Do not continue a burst against a rate-limited bridge.
+							if (
+								error instanceof Error &&
+								error.message.startsWith('Bond HTTP 429 ')
+							)
+								stop = true
+						}
+						if (cursor < positions.length && !stop) await wait(50)
+					}
+				}
+				await Promise.all([worker(), worker()])
+				// Preserve normal bridge outage handling and persisted cooldown.
+				if (!received && networkError) throw networkError
+				return { positions }
+			},
+		})
+	}
+
 	const bondApi = {
+		getShadePositions,
 		async getStatus() {
 			const bridges = await listPublicBridges()
 			return {
